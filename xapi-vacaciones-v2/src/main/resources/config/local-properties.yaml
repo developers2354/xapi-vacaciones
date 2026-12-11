@@ -1,0 +1,26 @@
+# API Configurations
+api:
+  id: "20781739"
+
+healthcheck.api.id: "00000001"
+
+# xapi mantiene el puerto 8091 que ya está en common.yaml
+# Para local, las llamadas a bapi van por HTTP (sin TLS)
+http:
+  downstream.protocol: "HTTP"
+
+# Tokens aceptados: portal web (365d5e87…) y Colaborapp (cf0329c2…).
+security:
+  jwt:
+    audiences: "api://365d5e87-d398-4a85-b604-20734894a903,365d5e87-d398-4a85-b604-20734894a903,api://cf0329c2-18ca-4323-bdc7-08201aa76947,cf0329c2-18ca-4323-bdc7-08201aa76947,api://ff21d906-4f4e-4cfd-b8aa-32cfa8be5307,ff21d906-4f4e-4cfd-b8aa-32cfa8be5307"
+    scopes: "administrator-vacations,qaapicolaborapp,apicolaborapp"
+  # SOLO LOCAL: permite simular a otro usuario (x-simulate-email). Ver security/caller.xml.
+  simulation:
+    enabled: "true"
+    allowWrites: "true"
+
+# RF26 - Sistema de Liquidaciones (Client App de Anypoint). Solo el HASH SHA-256 del client_secret.
+integrations:
+  liquidaciones:
+    clientIds: "liquidaciones-local"
+    secretHash: ""

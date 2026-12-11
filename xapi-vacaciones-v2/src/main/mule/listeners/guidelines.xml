@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        XAPI - Lineamientos (RF12-14). Todos exigen token; delegan en BAPI con x-caller-email.
+          GET /api/v1/guidelines/metadata → { documento: { existe, nombreArchivo, ... } }
+          GET /api/v1/guidelines          → PDF (sin wrap; Content-Disposition y ETag expuestos)
+          PUT /api/v1/guidelines          → body application/pdf; If-Match; x-file-name → { documento: {...} }
+    -->
+
+    <flow name="xapi-get-guidelines-metadata-flow" doc:id="xapi-guide-meta-001">
+        <set-variable value="#[now()]" doc:name="Set StartDate" doc:id="xapi-guide-meta-start-001" variableName="startDate" />
+        <set-variable value="#[attributes.headers['x-trace-id'] default correlationId]" doc:name="Set TraceId" doc:id="xapi-guide-meta-trace-001" variableName="traceId" />
+        <try doc:name="Try BAPI" doc:id="xapi-guide-meta-try-001">
+            <http:request method="GET" doc:name="GET BAPI metadata" doc:id="xapi-guide-meta-request-001"
+                config-ref="HTTP_Request_BAPI" path="/guidelines/metadata">
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <ee:transform doc:name="Wrap Response" doc:id="xapi-guide-meta-wrap-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+---
+wrap({ "documento": payload, "clv_mensaje": "0", "des_mensaje": "" }, vars.startDate, vars.traceId)]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+    </flow>
+
+    <flow name="xapi-get-guidelines-file-flow" doc:id="xapi-guide-file-001">
+        <set-variable value="#[attributes.headers['x-trace-id'] default correlationId]" doc:name="Set TraceId" doc:id="xapi-guide-file-trace-001" variableName="traceId" />
+        <try doc:name="Try BAPI" doc:id="xapi-guide-file-try-001">
+            <http:request method="GET" doc:name="GET BAPI PDF" doc:id="xapi-guide-file-request-001"
+                config-ref="HTTP_Request_BAPI" path="/guidelines">
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <set-variable variableName="outboundHeaders" doc:name="Set File Headers" doc:id="xapi-guide-file-headers-001"
+            value="#[output application/java --- { 'Content-Type': 'application/pdf', 'Content-Disposition': attributes.headers['content-disposition'] default 'inline; filename=&quot;Lineamientos.pdf&quot;', 'ETag': attributes.headers['etag'] default '', 'Access-Control-Expose-Headers': 'Content-Disposition, ETag', 'x-content-type-options': 'nosniff', 'cache-control': 'no-cache' }]" />
+        <set-variable variableName="httpStatus" value="#[200]" doc:name="Set httpStatus" doc:id="xapi-guide-file-status-001" />
+    </flow>
+
+    <flow name="xapi-put-guidelines-flow" doc:id="xapi-guide-put-001">
+        <set-variable value="#[now()]" doc:name="Set StartDate" doc:id="xapi-guide-put-start-001" variableName="startDate" />
+        <set-variable value="#[attributes.headers['x-trace-id'] default correlationId]" doc:name="Set TraceId" doc:id="xapi-guide-put-trace-001" variableName="traceId" />
+        <set-variable variableName="guideIfMatch" value="#[(attributes.headers['if-match'] default '') as String]" doc:name="Save If-Match" doc:id="xapi-guide-put-ifmatch-001" />
+        <set-variable variableName="guideFileName" value="#[(attributes.headers['x-file-name'] default '') as String]" doc:name="Save File Name" doc:id="xapi-guide-put-name-001" />
+        <try doc:name="Try BAPI" doc:id="xapi-guide-put-try-001">
+            <http:request method="PUT" doc:name="PUT BAPI guidelines" doc:id="xapi-guide-put-request-001"
+                config-ref="HTTP_Request_BAPI" path="/guidelines">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
+    "Content-Type"   : "application/pdf",
+    "x-file-name"    : vars.guideFileName
+} ++ (if (isEmpty(vars.guideIfMatch)) {} else { "If-Match": vars.guideIfMatch })]]]></http:headers>
+                <!-- El conector HTTP no tiene tipo de error para 412: se acepta y se revisa abajo -->
+                <http:response-validator>
+                    <http:success-status-code-validator values="200..299,412" />
+                </http:response-validator>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <choice doc:name="¿Versión desactualizada?" doc:id="xapi-guide-put-412-choice-001">
+            <when expression="#[(attributes.statusCode default 200) == 412]">
+                <raise-error type="APP:PRECONDITION_FAILED" description="El documento fue actualizado por otra persona. Recarga la página e intenta de nuevo." doc:name="Raise 412" doc:id="xapi-guide-put-412-001" />
+            </when>
+        </choice>
+        <ee:transform doc:name="Wrap Response" doc:id="xapi-guide-put-wrap-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+---
+wrap({ "documento": payload, "clv_mensaje": "0", "des_mensaje": "" }, vars.startDate, vars.traceId)]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+    </flow>
+
+</mule>

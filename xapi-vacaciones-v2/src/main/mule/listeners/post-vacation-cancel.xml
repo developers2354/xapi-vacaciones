@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+    <flow name="post-vacation-cancel-flow">
+        <logger level="INFO" message='#["Executing | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " - Cancel Vacation Request"]' />
+        <try doc:name="Try" doc:id="xapi-cancel-try-001">
+            <http:request method="POST" doc:name="Request" doc:id="xapi-cancel-http-001" config-ref="HTTP_Request_BAPI" path="/vacations/cancel">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
+    "Content-Type"    : "application/json"
+}]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <set-variable variableName="downstreamErrorBody" value='#[%dw 2.0
+output application/java
+var errorPayload = error.errorMessage.payload default null
+---
+if (errorPayload is String) errorPayload
+else if (errorPayload is Binary) (errorPayload as String {encoding: "UTF-8"})
+else if (errorPayload is Object or errorPayload is Array) write(errorPayload, "application/json")
+else if (errorPayload == null) "null"
+else "unavailable"]' doc:name="Save Downstream Error"/>
+                    <set-variable variableName="downstreamHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Downstream HTTP Status"/>
+                    <logger level="ERROR" doc:name="Downstream Error Detail" message='#[output application/java --- "DOWNSTREAM ERROR | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | status=" ++ (error.errorType.identifier default "UNKNOWN") ++ " | body=" ++ (vars.downstreamErrorBody default "null")]' />
+                    <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <ee:transform doc:name="Wrap Response" doc:id="xapi-cancel-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+// Síncrono (sin jobs): exponer el resultado real del downstream (sapi-oracle vía bapi)
+var downstream = payload.data default {}
+---
+wrap({
+    "clv_estado":  1,
+    "des_mensaje": downstream.message default "Cancelación ejecutada correctamente en Oracle HCM.",
+    "status":      downstream.status default "SUCCESS",
+    "canceladas":  downstream.canceladas default null
+}, vars.startDate, vars.traceId)]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <logger level="INFO" doc:name="Logger" message='#[output application/java --- "Response | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " -> " ++ write(payload, "application/json")]' />
+    </flow>
+</mule>

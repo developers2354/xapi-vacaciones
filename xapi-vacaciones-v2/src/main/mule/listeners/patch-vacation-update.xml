@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+    <flow name="patch-vacation-update-flow">
+        <logger level="INFO" message='#["Executing | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " - Update Vacation Request"]' />
+		<try doc:name="Try" doc:id="d54764b4-779e-4058-939b-2c91ab598717" >
+			<http:request method="PATCH" doc:name="Request" doc:id="f8f7464b-0811-4b6b-beb8-7b4d386f55cb" config-ref="HTTP_Request_BAPI" path="/vacations">
+			<http:headers ><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
+    "Content-Type"    : "application/json"
+}]]]></http:headers>
+			</http:request>
+		        <error-handler>
+            <on-error-propagate type="HTTP:CONNECTIVITY">
+                <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate type="HTTP:TIMEOUT">
+                <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+            </on-error-propagate>
+            <!-- Un 409 puede llegar como MULE:UNKNOWN; tomar el código de los
+                 atributos de la respuesta en lugar de depender del error type. -->
+            <on-error-propagate when="#[
+                (error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT')
+                or (((error.errorMessage.attributes.statusCode default 0) as Number) &gt;= 400)
+                or (error.errorType.identifier == 'UNKNOWN')
+            ]">
+                <!--
+                    FIX: Capturar el body del ERROR del downstream (bapi), no el payload de la petición.
+                    error.errorMessage.payload trae la respuesta de error de bapi (JSON plano).
+                -->
+                <set-variable variableName="downstreamErrorBody"
+                    value="#[%dw 2.0 output application/java --- write((error.errorMessage.payload default {}), &quot;application/json&quot;)]"
+                    doc:name="Save Downstream Error"/>
+                <set-variable variableName="downstreamHttpStatus"
+                    value="#[%dw 2.0
+import try from dw::Runtime
+output application/java
+var statusCode = (error.errorMessage.attributes.statusCode default null)
+var errorDescription = (error.description default '') as String
+var knownStatusCodes = ['400', '401', '403', '404', '405', '409', '500']
+var statusFromDescription = (knownStatusCodes filter ((code) -&gt; errorDescription contains code))[0] default null
+var resolvedStatusCode = if (statusCode != null) (statusCode as String) else statusFromDescription
+var rawBody = (vars.downstreamErrorBody default '') as String
+var parsedBody = (try(() -&gt; read(rawBody, 'application/json')).result) default {}
+var bodyStatus = upper((parsedBody.error.title default '') as String)
+var statusMap = {
+    '400': 'BAD_REQUEST',
+    '401': 'UNAUTHORIZED',
+    '403': 'FORBIDDEN',
+    '404': 'NOT_FOUND',
+    '405': 'METHOD_NOT_ALLOWED',
+    '409': 'CONFLICT',
+    '500': 'INTERNAL_SERVER_ERROR'
+}
+var canonicalStatuses = ['BAD_REQUEST', 'UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND', 'METHOD_NOT_ALLOWED', 'CONFLICT', 'INTERNAL_SERVER_ERROR']
+---
+if (resolvedStatusCode != null)
+    statusMap[resolvedStatusCode] default (error.errorType.identifier default 'INTERNAL_SERVER_ERROR')
+else if (canonicalStatuses contains bodyStatus)
+    bodyStatus
+else
+    error.errorType.identifier default 'INTERNAL_SERVER_ERROR']"
+                    doc:name="Save Downstream HTTP Status"/>
+                <logger level="ERROR" doc:name="Downstream Error Detail"
+                    message='#[output application/java --- "DOWNSTREAM ERROR | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | errorType=" ++ ((error.errorType.namespace default "MULE") as String) ++ ":" ++ ((error.errorType.identifier default "UNKNOWN") as String) ++ " | httpStatus=" ++ ((error.errorMessage.attributes.statusCode default "UNKNOWN") as String) ++ " | propagatedStatus=" ++ (vars.downstreamHttpStatus default "UNKNOWN") ++ " | body=" ++ ((vars.downstreamErrorBody default "null") as String)]' />
+                <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+            </on-error-propagate>
+        </error-handler>
+    </try>
+	<ee:transform doc:name="Wrap Response" doc:id="xapi-wrap-vac-update-001">
+		<ee:message>
+			<ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+// Síncrono (sin jobs): exponer el resultado real del downstream (sapi-oracle vía bapi)
+var downstream = payload.data default {}
+---
+wrap({
+    "clv_estado":   1,
+    "des_mensaje":  downstream.message default "Solicitud de vacaciones actualizada correctamente en Oracle HCM.",
+    "status":       downstream.status default "SUCCESS",
+    "agregadas":    downstream.agregadas default null,
+    "eliminadas":   downstream.eliminadas default null,
+    "actualizadas": downstream.actualizadas default null
+}, vars.startDate, vars.traceId)]]></ee:set-payload>
+		</ee:message>
+		<ee:variables>
+			<ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+		</ee:variables>
+	</ee:transform>
+    </flow>
+</mule>

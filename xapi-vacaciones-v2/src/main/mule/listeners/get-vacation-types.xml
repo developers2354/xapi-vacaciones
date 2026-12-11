@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+    <!--
+        XAPI - GET /api/v1/vacations/types
+        Retorna los tipos de vacaciones disponibles con su balance (días disponibles).
+
+        OPTIMIZACIÓN v2:
+        - Agregado startDate al inicio del flujo (antes faltaba — el wrap lo usaba pero era null).
+        - Timings [TIMING] agregados para medir:
+            1. Tiempo de la llamada al BAPI /vacations/types
+            2. Tiempo del DataWeave transform (normalize + wrap)
+            3. Tiempo total del flujo XAPI
+        - Fusionados 2 transforms seguidos (Normalize + Wrap) en 1 solo transform.
+          Antes: 2 pasadas sobre el array (O(2n)) → Ahora: 1 pasada (O(n)).
+    -->
+    <flow name="get-vacation-types-flow">
+
+        <set-variable variableName="startDate" value="#[now()]"
+            doc:name="Set startDate" doc:id="xapi-var-types-startdate-001" />
+        <set-variable variableName="traceId"
+            value="#[attributes.headers['x-trace-id'] default correlationId]"
+            doc:name="Set traceId" doc:id="xapi-var-types-traceid-001" />
+
+        <logger level="INFO" message='#["Executing | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " - Get Vacation Types by Employee | personId=" ++ (vars.personId default "")]' />
+
+        <!-- Tiempo inicio llamada al BAPI -->
+        <set-variable variableName="startBapiCall" value="#[(now() as DateTime)]"
+            doc:name="Set startBapiCall" doc:id="xapi-var-types-start-bapi-001" />
+
+        <try doc:name="Try" doc:id="83e163d9-e92b-4a64-a170-114744c40b58" >
+            <http:request method="GET" doc:name="Request" doc:id="76fe6ea8-dd97-468b-8d0d-efed775c88e3" config-ref="HTTP_Request_BAPI" path="/vacations/types" >
+                <http:headers ><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
+    "Content-Type" : "application/json"
+}]]]></http:headers>
+                <http:query-params ><![CDATA[#[output application/java
+---
+{
+	"personId"      : vars.personId,
+	"assignmentId"  : vars.assignmentId,
+	"legalEntityId" : vars.legalEntityId
+}]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Log tiempo de la llamada al BAPI (incluye sapi-oracle types + N balance en paralelo) -->
+        <logger level="INFO" doc:name="LOG Tiempo BAPI types"
+            doc:id="xapi-log-types-bapi-time-001"
+            message='#[%dw 2.0
+output application/java
+var ms = ((now() as DateTime) - vars.startBapiCall) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | BAPI /vacations/types (types + N balance en paralelo) | personId=" ++ (vars.personId default "") ++ " | tipos=" ++ (sizeOf(payload default []) as String) ++ " | tiempo=" ++ ms as String ++ "ms"]' />
+
+        <!-- Tiempo inicio DataWeave transform -->
+        <set-variable variableName="startProcessing" value="#[(now() as DateTime)]"
+            doc:name="Set startProcessing" doc:id="xapi-var-types-start-proc-001" />
+
+        <!--
+            OPTIMIZACIÓN: fusión de 2 transforms en 1 solo
+            Antes:
+              1. "Normalize Vacation Types" → map sobre payload (O(n))
+              2. "Wrap Response"            → wrap sobre resultado anterior (O(n))
+            Ahora: 1 solo transform que normaliza y envuelve en la misma pasada (O(n))
+        -->
+        <ee:transform doc:name="Normalize and Wrap Response" doc:id="xapi-vt-normalize-wrap-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+
+var items = payload default []
+
+// Normalizar y construir en una sola pasada
+// Antes: 2 transforms separados (normalize → wrap) = 2 iteraciones
+// Ahora: 1 transform que hace ambas cosas = 1 iteración
+var normalized = items map (item) -> {
+    "id"              : (item.payload.id default item.id default "") as String,
+    "name"            : (item.payload.name default item.name default "") as String,
+    "diasDisponibles" : item.payload.diasDisponibles default item.diasDisponibles default 0,
+    "fechaLimite"     : item.payload.fechaLimite default item.fechaLimite default null
+}
+---
+wrap(normalized, vars.startDate, vars.traceId)]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <!-- Log tiempos: DataWeave + total XAPI -->
+        <logger level="INFO" doc:name="LOG Timing XAPI Types"
+            doc:id="xapi-log-types-timing-001"
+            message='#[%dw 2.0
+output application/java
+var procMs  = ((now() as DateTime) - vars.startProcessing) as Number {unit: "milliseconds"}
+var totalMs = ((now() as DateTime) - (vars.startDate as DateTime)) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | personId=" ++ (vars.personId default "") ++ " | procesamiento_dw=" ++ procMs as String ++ "ms | total_xapi_types=" ++ totalMs as String ++ "ms"]' />
+
+    </flow>
+</mule>

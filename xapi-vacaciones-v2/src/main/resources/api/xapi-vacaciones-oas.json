@@ -1,0 +1,1654 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "XAPI Vacaciones v2 — Capa de Experiencia",
+    "version": "2.1.0",
+    "description": "API de experiencia (xapi) del sistema de vacaciones. Orquesta xapi → bapi → sapi (Oracle HCM / PostgreSQL).\n\n**Envelope de respuesta:** todas las respuestas vienen envueltas:\n```json\n{ \"data\": { \"response\": <contenido> }, \"meta\": { \"status\": \"SUCCESS\", \"time_elapsed\": \"123ms\", \"id_transaction\": \"...\" } }\n```\nEn `GET /team/data` el `meta` agrega `limit`, `offset`, `count` y `data.response` es un arreglo directo.\n\n**Errores:** también van envueltos → `{ \"data\": { \"response\": { \"error\": { code, title, message, ... } } }, \"meta\": { \"status\": \"ERROR\", ... } }` con su código HTTP (4xx/5xx). En éxito `meta.status` = `\"SUCCESS\"`.\n\n**Roles (`role`):** `EMPLOYEE` | `MANAGER` | `SUBSTITUTE`.\n- En `/vacations/details` y `/employee/vacations/summary`: `EMPLOYEE` = vista personal; `MANAGER` y `SUBSTITUTE` = vista de aprobación (con empalmes/`ver_marca`; requieren `managerId`).\n\n**Síncronos vs asíncrono:** create (`POST /vacations`), update (`PATCH /vacations`) y cancel (`POST /vacations/cancel`) son **SÍNCRONOS**: esperan a Oracle HCM y responden el resultado real (`status:\"SUCCESS\"`) o el **error real de Oracle** (canónico, con `oracleStatus`/`oracleResponse`). Solo `PATCH /vacations/action` es asíncrono: responde `ACCEPTED` + `jobId`; el resultado llega por `GET /notifications` y se consulta en `GET /vacations/action/status/{jobId}`.\n\n**Tipos de notificación** (`GET /notifications`, campo `tipo`): éxito → `VACACION_CREADA`, `VACACION_APROBADA`, `VACACION_RECHAZADA`, `VACACION_ACTUALIZADA`, `VACACION_CANCELADA`; fallo → `CREACION_FALLIDA`, `ACCION_FALLIDA`, `ACTUALIZACION_FALLIDA`, `CANCELACION_FALLIDA` (el `mensaje` lleva el motivo real de Oracle).\n\n**Header opcional** `x-trace-id` en todos los endpoints (si no se envía se genera). Los curls de ejemplo usan `http://localhost:8091/api/v1`."
+  },
+  "servers": [
+    { "url": "http://localhost:8091/api/v1", "description": "Ejecución local directa" },
+    { "url": "http://localhost:8080/proxy/api/v1", "description": "Proxy local (swagger-local.js) → QA CloudHub" },
+    { "url": "https://qa-xapi-vacaciones-v2-ik7c8u.ntmv5b.usa-e1.cloudhub.io/api/v1", "description": "QA CloudHub (Anypoint Manager)" }
+  ],
+  "tags": [
+    { "name": "Vacations", "description": "Solicitud, actualización, aprobación, cancelación y consulta de vacaciones/ausencias." },
+    { "name": "Employee", "description": "Información del empleado, departamentos, reportes directos y búsqueda." },
+    { "name": "Team", "description": "Datos del equipo para la vista del gerente." },
+    { "name": "Substitutes", "description": "Gestión de suplentes (PostgreSQL)." },
+    { "name": "Notifications", "description": "Notificaciones del usuario." },
+    { "name": "Catalog", "description": "Catálogos (motivos, tipos)." },
+    { "name": "Jobs", "description": "Estado de jobs asíncronos." }
+  ],
+  "paths": {
+    "/employee/{workerNumber}": {
+      "get": {
+        "summary": "Información del empleado por número de empleado",
+        "operationId": "getEmployeeInfo",
+        "tags": ["Employee"],
+        "description": "Recibe el número de empleado, obtiene el personId y retorna la info completa. Incluye `roles` (COLABORADOR, LIDER, SUPLENTE, ADMIN_PERSONAL, LIQUIDACIONES), `permisos` del portal web y los datos del gerente suplido.\n\n**Combinaciones:**\n```bash\n# Con foto (default)\ncurl 'http://localhost:8091/api/v1/employee/90000002'\n# Sin foto (más rápido) → photo:\"\"\ncurl 'http://localhost:8091/api/v1/employee/90000002?includePhoto=false'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "workerNumber", "in": "path", "required": true, "schema": { "type": "string", "example": "90000002" } },
+          { "name": "includePhoto", "in": "query", "required": false, "description": "false omite la foto base64", "schema": { "type": "boolean", "default": true } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Información del empleado",
+            "content": { "application/json": { "example": {
+              "data": { "response": {
+                "personId": "300000000000105", "personNumber": "90000002", "assignmentNumber": "E90000002",
+                "jobName": "PROGRAMADOR", "positionName": "PROGRAMADOR", "name": "Colaborador Ejemplo Dos",
+                "department": "06 DESARROLLO DE SOLUCIONES DE TI XIII", "center": "230463", "company": "COPPEL SA DE CV",
+                "hireDate": "2021-07-20", "seniority": "4.10", "managerName": "Gerente Ejemplo",
+                "assignmentId": "300000032301856", "legalEntityId": "300000002909032", "photo": "",
+                "employeeCategoryCode": "GCP_TRAB", "employeeCategory": "Trabajadores", "isDirectivo": false, "roles": ["COLABORADOR", "SUPLENTE"], "permisos": [], "assignmentIdGerente": "300000000000104", "personIdGerente": "300000000000102"
+              } },
+              "meta": { "status": "SUCCESS", "time_elapsed": "2583ms", "id_transaction": "vacaciones_v1_22427e6c" }
+            } } }
+          },
+          "404": { "description": "Empleado no encontrado" }
+        }
+      }
+    },
+    "/vacations": {
+      "post": {
+        "summary": "Registrar vacaciones / ausencia del usuario del token",
+        "operationId": "addVacation",
+        "tags": ["Vacations"],
+        "description": "**Síncrono para creación**: espera a Oracle y devuelve `absenceId`. La solicitud siempre se registra para el usuario autenticado (bapi obtiene el `personId` del token; RF3: solo el colaborador agenda sus propias vacaciones) y queda pendiente de autorización. `duration` 1=día completo, 0.5=medio día; `tipo` c/m/v.",
+        "parameters": [ { "$ref": "#/components/parameters/TraceId" } ],
+        "requestBody": { "required": true, "content": { "application/json": {
+          "schema": { "$ref": "#/components/schemas/VacationRequest" },
+          "example": { "assignmentId": "300000000000201", "absenceTypeId": "300004866557268", "comments": "Viaje familiar", "legalEntityId": "300000002909032", "employeeName": "Nombre del colaborador", "dates": [ { "date": "2026-09-15", "duration": 1.0, "tipo": "c", "turno": "Completo" } ] }
+        } } },
+        "responses": { "201": { "description": "Ausencia creada (pendiente de autorización)", "content": { "application/json": { "example": {
+          "data": { "response": [ { "des_mensaje": "Tu solicitud ha sido recibida correctamente", "clv_estado": 1, "status": "SUCCESS", "absenceId": "300004889011604" } ] },
+          "meta": { "status": "SUCCESS", "time_elapsed": "280ms", "id_transaction": "vacaciones_v1_e6f28970" }
+        } } } }, "400": { "$ref": "#/components/responses/BadRequest" }, "409": { "$ref": "#/components/responses/Conflict" }, "502": { "$ref": "#/components/responses/DownstreamError" }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "504": { "$ref": "#/components/responses/GatewayTimeout" } }
+      },
+      "patch": {
+        "summary": "Actualizar días/comentario de una solicitud pendiente",
+        "operationId": "updateVacationDays",
+        "tags": ["Vacations"],
+        "description": "**Síncrono para la actualización**: solo el dueño de la ausencia (según Oracle) puede modificarla, y únicamente si está pendiente (`AWAITING`). bapi toma el `personId` del token; autorizadas, rechazadas, canceladas, completadas o desconocidas permanecen bloqueadas. Al actualizar se notifica `VACACION_ACTUALIZADA`.",
+        "parameters": [ { "$ref": "#/components/parameters/TraceId" } ],
+        "requestBody": { "required": true, "content": { "application/json": {
+          "schema": { "$ref": "#/components/schemas/VacationUpdateRequest" },
+          "example": { "absenceId": "300004873082342", "comments": "Ajuste de fechas", "dates": [ { "date": "2026-07-22", "duration": 1, "tipo": "c", "turno": "Completo" } ] }
+        } } },
+        "responses": { "200": { "description": "Actualización aceptada; status puede ser SUCCESS o PARTIAL_SUCCESS", "content": { "application/json": { "example": {
+          "data": { "response": { "clv_estado": 1, "des_mensaje": "Solicitud de vacaciones actualizada correctamente en Oracle HCM.", "status": "SUCCESS", "agregadas": 1, "eliminadas": 1, "actualizadas": 0 } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "434ms", "id_transaction": "vacaciones_v1_de6eea50" }
+        } } } }, "400": { "$ref": "#/components/responses/BadRequest" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "502": { "$ref": "#/components/responses/DownstreamError" }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "504": { "$ref": "#/components/responses/GatewayTimeout" } }
+      }
+    },
+    "/vacations/action": {
+      "patch": {
+        "summary": "Aprobar o rechazar (asíncrono)",
+        "operationId": "vacationAction",
+        "tags": ["Vacations"],
+        "description": "**Asíncrono**: responde `ACCEPTED` + `jobId` (`vac_action_...`); verifica el estatus real en Oracle y reintenta en background. El resultado llega por `GET /notifications` (`VACACION_APROBADA`/`VACACION_RECHAZADA`/`ACCION_FALLIDA`) y también puede consultarse en `GET /vacations/action/status/{jobId}`. El body solo lleva `absenceId`, `action` y `comments` (opcional): bapi decide desde el token quién aprueba (gerente, suplente o N+2) y con qué firmante se ejecuta en Oracle; `autorizo` se registra con el nombre del usuario del token y se muestra luego en el summary.\n\n**Combinaciones:**\n```bash\n# APROBAR\ncurl -X PATCH 'http://localhost:8091/api/v1/vacations/action' -H 'Content-Type: application/json' -d '{\"absenceId\":\"300004873061510\",\"action\":\"APPROVE\",\"comments\":\"OK\"}'\n# RECHAZAR\ncurl -X PATCH '.../vacations/action' -d '{\"absenceId\":\"...\",\"action\":\"REJECT\",\"comments\":\"No procede\"}'\n```",
+        "parameters": [ { "$ref": "#/components/parameters/TraceId" } ],
+        "requestBody": { "required": true, "content": { "application/json": {
+          "schema": { "$ref": "#/components/schemas/VacationAction" },
+          "example": { "absenceId": "300004873061510", "action": "APPROVE", "comments": "OK" }
+        } } },
+        "responses": { "200": { "description": "Acción aceptada (ACCEPTED + jobId, polleable)", "content": { "application/json": { "example": {
+          "data": { "response": { "status": "ACCEPTED", "message": "Solicitud enviada. El empleado recibirá una notificación con el resultado.", "jobId": "vac_action_300004873061510_1780504523538" } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "326ms", "id_transaction": "vacaciones_v1_a62c7310" }
+        } } } }, "400": { "$ref": "#/components/responses/BadRequest" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "502": { "$ref": "#/components/responses/DownstreamError" }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "504": { "$ref": "#/components/responses/GatewayTimeout" } }
+      }
+    },
+    "/vacations/cancel": {
+      "post": {
+        "summary": "Cancelar vacaciones — individual o batch (síncrono)",
+        "operationId": "cancelVacation",
+        "tags": ["Vacations"],
+        "description": "**Síncrono**: espera el batch en Oracle y responde el resultado real; en error devuelve el detalle real de Oracle. Cada item lleva `absenceId` y `des_comentario`; bapi resuelve el dueño (Oracle/token). Acepta **objeto** o **array** (batch). Notificación de éxito `VACACION_CANCELADA` (async).\n\n**Combinaciones:**\n```bash\n# Individual (objeto)\ncurl -X POST 'http://localhost:8091/api/v1/vacations/cancel' -H 'Content-Type: application/json' -d '{\"absenceId\":\"300004872996369\",\"des_comentario\":\"No hay permisos\"}'\n# Batch (array)\ncurl -X POST '.../vacations/cancel' -d '[{\"absenceId\":\"300004873064162\",\"des_comentario\":\"cancela 1\"},{\"absenceId\":\"300004873083318\",\"des_comentario\":\"cancela 2\"}]'\n```",
+        "parameters": [ { "$ref": "#/components/parameters/TraceId" } ],
+        "requestBody": { "required": true, "content": { "application/json": {
+          "schema": { "oneOf": [ { "$ref": "#/components/schemas/CancelItem" }, { "type": "array", "items": { "$ref": "#/components/schemas/CancelItem" } } ] },
+          "example": [ { "absenceId": "300004873064162", "des_comentario": "cancela 1" }, { "absenceId": "300004873083318", "des_comentario": "cancela 2" } ]
+        } } },
+        "responses": { "200": { "description": "Cancelación aceptada", "content": { "application/json": { "example": {
+          "data": { "response": { "clv_estado": 1, "des_mensaje": "Cancelación ejecutada correctamente en Oracle HCM.", "status": "SUCCESS", "canceladas": 1 } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "348ms", "id_transaction": "vacaciones_v1_37ecbd70" }
+        } } } }, "400": { "description": "Falta absenceId" } }
+      }
+    },
+    "/vacations/{absenceId}": {
+      "delete": {
+        "summary": "Eliminar (retirar) una solicitud de vacaciones",
+        "operationId": "deleteVacation",
+        "tags": ["Vacations"],
+        "description": "Retira una ausencia en Oracle HCM (ORA_WITHDRAWN) vía BAPI. `absenceId` en la ruta. Solo el dueño de la ausencia (usuario del token) puede eliminarla.",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "absenceId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Vacaciones eliminadas" }, "404": { "description": "Ausencia no encontrada" } }
+      }
+    },
+    "/catalog/reasons": {
+      "get": {
+        "summary": "Catálogo de motivos de vacaciones",
+        "operationId": "getCatalogReasons",
+        "tags": ["Catalog"],
+        "description": "Motivos activos (PostgreSQL).\n```bash\ncurl 'http://localhost:8091/api/v1/catalog/reasons'\n```",
+        "parameters": [ { "$ref": "#/components/parameters/TraceId" } ],
+        "responses": { "200": { "description": "Lista de motivos", "content": { "application/json": { "example": {
+          "data": { "response": [ { "id": 0, "nombre": "Dias pendientes ano anterior" }, { "id": 4, "nombre": "Otro" } ] },
+          "meta": { "status": "SUCCESS", "time_elapsed": "93ms", "id_transaction": "vacaciones_v1_ada1b0ce" }
+        } } } } }
+      }
+    },
+    "/vacations/types": {
+      "get": {
+        "summary": "Tipos de ausencia con días disponibles",
+        "operationId": "getVacationTypes",
+        "tags": ["Vacations"],
+        "description": "Tipos en los que el empleado está registrado y sus días disponibles.\n```bash\ncurl 'http://localhost:8091/api/v1/vacations/types?personId=300000000000105&assignmentId=300000032301856&legalEntityId=300000002909032'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "personId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "assignmentId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "legalEntityId", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Catálogo de tipos", "content": { "application/json": { "example": {
+          "data": { "response": [
+            { "id": "300004866585228", "name": "Vacaciones por antigüedad del año en curso", "diasDisponibles": 17.5 },
+            { "id": "300004866557268", "name": "Vacaciones de días adicionales", "diasDisponibles": 15 },
+            { "id": "300004866557346", "name": "Vacaciones por beneficio de directivo", "diasDisponibles": 2 }
+          ] },
+          "meta": { "status": "SUCCESS", "time_elapsed": "1555ms", "id_transaction": "vacaciones_v1_d69554c0" }
+        } } } } }
+      }
+    },
+    "/vacations/schedule": {
+      "get": {
+        "summary": "Días agendados y pendientes (sirve de historial)",
+        "operationId": "getVacationSchedule",
+        "tags": ["Vacations"],
+        "description": "Todas las ausencias del empleado (agendadas + pendientes). Sirve como historial. Paginación server-side (`limit`/`offset` se pasan a Oracle `/absences`).\n```bash\ncurl 'http://localhost:8091/api/v1/vacations/schedule?personId=300000000000101&limit=10&offset=0'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "personId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "required": false, "description": "Máximo de ausencias a devolver (paginación Oracle)", "schema": { "type": "string", "default": "100" } },
+          { "name": "offset", "in": "query", "required": false, "description": "Desplazamiento para paginación", "schema": { "type": "string", "default": "0" } }
+        ],
+        "responses": { "200": { "description": "Arreglo de ausencias", "content": { "application/json": { "example": {
+          "data": { "response": [
+            { "absenceId": "300004870930803", "absenceTypeId": "300004866585228", "absenceType": "Vacaciones por antigüedad del año en curso", "status": "SCHEDULED", "startDate": "2026-12-11", "endDate": "2026-12-11", "duration": 0.5, "startTime": "13:00", "endTime": "18:00", "comments": "" },
+            { "absenceId": "300004873061636", "absenceTypeId": "300004866557268", "absenceType": "Vacaciones de días adicionales", "status": "AWAITING", "startDate": "2026-08-20", "endDate": "2026-08-20", "duration": 1, "startTime": "08:00", "endTime": "18:00", "comments": "Ajuste por viaje" }
+          ] },
+          "meta": { "status": "SUCCESS", "time_elapsed": "1287ms", "id_transaction": "vacaciones_v1_2f42062e" }
+        } } } } }
+      }
+    },
+    "/vacations/details": {
+      "get": {
+        "summary": "Detalle de una ausencia (vista por rol)",
+        "operationId": "getVacationDetails",
+        "tags": ["Vacations"],
+        "description": "El **rol** define qué devuelve y qué params se requieren. Cada elemento del detalle incluye `days`, con los días individuales ordenados, IDs de Oracle, duración, horarios y tipo Completo/Matutino/Vespertino.\n\n| role | params requeridos | devuelve |\n|------|-------------------|----------|\n| `EMPLOYEE` (default) | `absenceId`, `personId` | **solo el detalle** de esa ausencia (array), **sin empalmes** |\n| `MANAGER` / `SUBSTITUTE` | + `managerId`, `assignmentId`, `legalEntityId` | vista de aprobación: `detalle` + **`empalmes`** + totales |\n\n**Combinaciones:**\n```bash\n# EMPLEADO (mínimo) → solo el detalle\ncurl 'http://localhost:8091/api/v1/vacations/details?absenceId=300004873061636&personId=300000000000101&role=EMPLOYEE'\n# GERENTE → detalle + empalmes\ncurl 'http://localhost:8091/api/v1/vacations/details?absenceId=300004873061636&personId=300000000000101&managerId=300000000000102&role=MANAGER&assignmentId=300000000000201&legalEntityId=300000002909032'\n# SUPLENTE → igual que gerente (con empalmes)\ncurl '.../vacations/details?absenceId=...&personId=...&managerId=...&role=SUBSTITUTE&assignmentId=...&legalEntityId=...'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "absenceId", "in": "query", "required": true, "schema": { "type": "string", "example": "300004873061636" } },
+          { "name": "personId", "in": "query", "required": true, "schema": { "type": "string", "example": "300000000000101" } },
+          { "name": "role", "in": "query", "required": false, "schema": { "type": "string", "enum": ["EMPLOYEE", "MANAGER", "SUBSTITUTE"], "default": "EMPLOYEE" } },
+          { "name": "managerId", "in": "query", "required": false, "description": "Requerido si role=MANAGER|SUBSTITUTE", "schema": { "type": "string", "example": "300000000000102" } },
+          { "name": "assignmentId", "in": "query", "required": false, "description": "Requerido si role=MANAGER|SUBSTITUTE", "schema": { "type": "string" } },
+          { "name": "legalEntityId", "in": "query", "required": false, "description": "Requerido si role=MANAGER|SUBSTITUTE", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "required": false, "description": "Cantidad máxima de elementos en el arreglo days", "schema": { "type": "integer", "minimum": 1, "default": 60 } },
+          { "name": "offset", "in": "query", "required": false, "description": "Desplazamiento dentro del arreglo days ordenado", "schema": { "type": "integer", "minimum": 0, "default": 0 } }
+        ],
+        "responses": { "200": { "description": "Detalle (shape según rol)", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VacationDetailsEnvelope" }, "examples": {
+          "EMPLEADO": { "summary": "role=EMPLOYEE → solo el detalle (array)", "value": {
+            "data": { "response": [ { "des_comentario": "Viaje familiar", "fec_fin": "Sábado, 26-09-2026", "fec_ini": "Viernes, 25-09-2026", "color": "#008000", "idu_estatus": 2, "colorletra": "#FFFFFF", "idu_folio": 300004892006607, "des_estatus": "Autorizada", "num_gerente": "", "color_gerente": "#000000", "num_dias": "1 Días", "idu_autorizo": 0, "nom_gerente": "", "fec_estatus": "Miércoles, 19-08-2026", "days": [ { "PersonAbsenceEntryDetailId": 300004892006608, "PersonAbsenceEntryId": 300004892006607, "AbsenceDate": "2026-09-25", "AbsenceDatetime": "2026-09-25T13:00:00+00:00", "AbsenceEndDatetime": "2026-09-25T18:00:00+00:00", "Duration": 0.5, "StartTime": "13:00", "EndTime": "18:00", "type": "Vespertino" }, { "PersonAbsenceEntryDetailId": 300004892006609, "PersonAbsenceEntryId": 300004892006607, "AbsenceDate": "2026-09-26", "AbsenceDatetime": "2026-09-26T08:00:00+00:00", "AbsenceEndDatetime": "2026-09-26T13:00:00+00:00", "Duration": 0.5, "StartTime": "08:00", "EndTime": "13:00", "type": "Matutino" } ] } ] },
+            "meta": { "status": "SUCCESS", "time_elapsed": "513ms", "id_transaction": "vacaciones_v1_278310a0" }
+          } },
+          "GERENTE": { "summary": "role=MANAGER → detalle + empalmes + totales", "value": {
+            "data": { "response": {
+              "clv_mensaje": 0, "num_diasporautorizar": 4, "des_mensaje": "", "num_diasvacaciones": 67.5, "num_adicionales": 60.5, "num_diasautorizados": 21.5, "num_decision": 5,
+              "detalle": [ { "des_comentario": "", "fec_fin": "20-08-2026", "fec_ini": "20-08-2026", "num_dias": "1 día", "idu_estatus": 1, "des_estatus": "Pendiente", "color": "#FFA500", "colorletra": "#000000", "color_gerente": "#000000", "idu_folio": 300004873061636, "fec_estatus": "03-06-2026", "days": [ { "PersonAbsenceEntryDetailId": 300004873061637, "PersonAbsenceEntryId": 300004873061636, "AbsenceDate": "2026-08-20", "AbsenceDatetime": "2026-08-20T08:00:00+00:00", "AbsenceEndDatetime": "2026-08-20T18:00:00+00:00", "Duration": 1, "StartTime": "08:00", "EndTime": "18:00", "type": "Completo" } ] } ],
+              "empalmes": [ { "num_dias": "1 día", "fec_fin": "2026-08-20", "fec_ini": "2026-08-20", "color": "#008000", "colorletra": "#FFFFFF", "idu_estatus": 2, "nom_estatus": "Autorizada", "num_empleado": 90000002, "nom_empleado": "Colaborador Ejemplo Dos", "fotoperfil": "300000000000105", "idu_folio": 300004872793343 } ],
+              "num_adicionalesagregadas": 52, "des_nota": "Calendario con días seleccionados por el colaborador"
+            } },
+            "meta": { "status": "SUCCESS", "time_elapsed": "1493ms", "id_transaction": "vacaciones_v1_a14f54e0" }
+          } },
+          "SUPLENTE": { "summary": "role=SUBSTITUTE → igual que MANAGER (mismos params, trae empalmes)", "value": {
+            "data": { "response": {
+              "clv_mensaje": 0, "num_diasporautorizar": 2, "des_mensaje": "", "num_diasvacaciones": 68.5, "num_adicionales": 61.5, "num_diasautorizados": 22.5, "num_decision": 5,
+              "detalle": [ { "des_comentario": "", "fec_fin": "20-08-2026", "fec_ini": "20-08-2026", "num_dias": "1 día", "idu_estatus": 1, "des_estatus": "Pendiente", "color": "#FFA500", "colorletra": "#000000", "color_gerente": "#000000", "idu_folio": 300004873061636, "fec_estatus": "04-06-2026", "days": [ { "PersonAbsenceEntryDetailId": 300004873061637, "PersonAbsenceEntryId": 300004873061636, "AbsenceDate": "2026-08-20", "AbsenceDatetime": "2026-08-20T08:00:00+00:00", "AbsenceEndDatetime": "2026-08-20T13:00:00+00:00", "Duration": 0.5, "StartTime": "08:00", "EndTime": "13:00", "type": "Matutino" } ] } ],
+              "empalmes": [ { "num_dias": "1 día", "fec_fin": "2026-08-20", "fec_ini": "2026-08-20", "color": "#008000", "colorletra": "#FFFFFF", "idu_estatus": 2, "nom_estatus": "Autorizada", "num_empleado": 90000002, "nom_empleado": "Colaborador Ejemplo Dos", "fotoperfil": "300000000000105", "idu_folio": 300004872793343 } ],
+              "num_adicionalesagregadas": 52, "des_nota": "Calendario con días seleccionados por el colaborador"
+            } },
+            "meta": { "status": "SUCCESS", "time_elapsed": "2046ms", "id_transaction": "vacaciones_v1_74b91e70" }
+          } }
+        } } } } }
+      }
+    },
+    "/employee/departments": {
+      "get": {
+        "summary": "Departamentos del gerente",
+        "operationId": "getDepartments",
+        "tags": ["Employee"],
+        "description": "Centros/departamentos bajo la jerarquía del gerente (incluye '-1' = TODOS).\n```bash\ncurl 'http://localhost:8091/api/v1/employee/departments?personId=300000000000102&assignmentId=300000000000104'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "personId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "assignmentId", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Centros", "content": { "application/json": { "example": {
+          "data": { "response": { "centros": [ { "nom_centro": "TODOS LOS DEPARTAMENTOS", "num_centro": "-1" }, { "nom_centro": "06 DESARROLLO DE SOLUCIONES DE TI XIII", "num_centro": "300000000000301" } ], "clv_mensaje": "0", "des_mensaje": "" } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "309ms", "id_transaction": "vacaciones_v1_5916f0c1" }
+        } } } } }
+      }
+    },
+    "/employee/direct-reports": {
+      "get": {
+        "summary": "Reportes directos del gerente",
+        "operationId": "getDirectReports",
+        "tags": ["Employee"],
+        "description": "Estructura jerárquica de la gente a cargo.\n```bash\ncurl 'http://localhost:8091/api/v1/employee/direct-reports?personId=300000000000103&assignmentId=300000011271315'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "personId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "assignmentId", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Reportes directos", "content": { "application/json": { "example": {
+          "data": { "response": [ { "personId": 300000000000102, "displayName": "Gerente Ejemplo", "assignmentId": 300000000000104, "assignmentName": "GERENTE DE DESARROLLO", "assignmentNumber": "E90423127", "directReportsCount": 20, "allReportsCount": 20, "isManager": true } ] },
+          "meta": { "status": "SUCCESS", "time_elapsed": "1389ms", "id_transaction": "vacaciones_v1_4a623700" }
+        } } } } }
+      }
+    },
+    "/workers/search": {
+      "get": {
+        "summary": "Buscar trabajadores",
+        "operationId": "searchWorkers",
+        "tags": ["Employee"],
+        "description": "Búsqueda en Oracle HCM (vía bapi). Requiere `personId`+`assignmentId` del solicitante; filtros `displayName` | `personNumber` | `departmentId` combinables; paginación `limit`/`offset`. Cada empleado trae `num_empleado` (corto) y `PersonId` (largo de Oracle — usarlo en el alta de suplentes).\n\n**Combinaciones:**\n```bash\n# Por nombre\ncurl '.../workers/search?personId=300000000000103&assignmentId=300000011271315&displayName=cris&limit=20&offset=0'\n# Por número\ncurl '.../workers/search?personId=...&assignmentId=...&personNumber=90000001'\n# Por departamento\ncurl '.../workers/search?personId=...&assignmentId=...&departmentId=300003086346625'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "personId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "assignmentId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "displayName", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "personNumber", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "departmentId", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "string", "default": "20" } },
+          { "name": "offset", "in": "query", "required": false, "schema": { "type": "string", "default": "0" } }
+        ],
+        "responses": { "200": { "description": "Empleados encontrados", "content": { "application/json": { "example": {
+          "data": { "response": { "empleados": [ { "num_centro": 300000000000301, "num_empleado": "90000002", "nom_empleado": "Colaborador Ejemplo Dos", "puesto": "PROGRAMADOR", "PersonId": "300000000000105", "assignmentId": "300000000000205" } ] } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "0ms", "id_transaction": "vacaciones_v1_ccbd2a84" }
+        } } } } }
+      }
+    },
+    "/team/kpis": {
+      "get": {
+        "summary": "KPIs de Estructura Organizacional",
+        "operationId": "getTeamKpis",
+        "tags": [
+          "Team"
+        ],
+        "description": "Total del subárbol, activos hoy, en vacaciones y próximas salidas (7 días) del gerente. Foto horaria (sapi-oracle) con caché de 10 min en bapi. Solo el gerente propio o uno al que supla. kpis = null y clv_mensaje = 1 si aún no hay foto.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          },
+          {
+            "name": "managerId",
+            "in": "query",
+            "required": true,
+            "description": "PersonId del gerente",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "KPIs del gerente",
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": { "response": { "kpis": { "total": 3, "activos": 3, "enVacaciones": 0, "proximas7d": 1, "asOf": "2026-12-01T10:00:00" }, "clv_mensaje": "0", "des_mensaje": "" } }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sesión inválida o token no aceptado"
+          },
+          "403": {
+            "description": "Sin relación con el gerente"
+          }
+        }
+      }
+    },
+    "/team/data": {
+      "get": {
+        "summary": "Datos del equipo (calendario del gerente)",
+        "operationId": "getTeamData",
+        "tags": ["Team"],
+        "description": "Empleados con ausencias para la vista del gerente. Filtrar por **`managerId`** O **`departmentId`**; `month`/`year` (puede dar []), `query` (nombre o número, prefijo), `limit`/`offset`. La respuesta es un **arreglo directo** en `data.response`; `meta` trae `limit/offset/count`.\n\n**Combinaciones:**\n```bash\n# Por gerente\ncurl '.../team/data?managerId=300000000000103&limit=250&offset=0'\n# Por departamento\ncurl '.../team/data?departmentId=300003086341901&limit=250&offset=0'\n# Por gerente + mes/año + búsqueda\ncurl '.../team/data?managerId=300000000000102&month=07&year=2026&query=JESUS&limit=250&offset=0'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "managerId", "in": "query", "required": false, "description": "Usar managerId O departmentId", "schema": { "type": "string" } },
+          { "name": "departmentId", "in": "query", "required": false, "description": "Usar managerId O departmentId", "schema": { "type": "string" } },
+          { "name": "month", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "year", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "query", "in": "query", "required": false, "description": "Nombre o número (prefijo)", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "string", "default": "20" } },
+          { "name": "offset", "in": "query", "required": false, "schema": { "type": "string", "default": "0" } }
+        ],
+        "responses": { "200": { "description": "Equipo (array + meta con count)", "content": { "application/json": { "example": {
+          "data": { "response": [ { "personId": "300000000000101", "displayName": "COLABORADOR EJEMPLO", "workerNumber": "90000001", "tienePendientes": true, "colorLetra": "#FFFF00", "colorEmpalmado": "#FF7043", "assignmentId": "300000000000201", "assignmentNumber": "E90000001", "nomEstatus": "Pendiente", "legalEntityId": "300000002909032", "employeeCategory": "Trabajadores" } ] },
+          "meta": { "status": "SUCCESS", "limit": 250, "offset": 0, "count": 1, "time_elapsed": "1814ms", "id_transaction": "vacaciones_v1_c3331030" }
+        } } } } }
+      }
+    },
+    "/team/employee/photo": {
+      "get": {
+        "summary": "Foto de un empleado del equipo",
+        "operationId": "getTeamEmployeePhoto",
+        "tags": ["Team"],
+        "description": "Foto (base64) de un empleado.\n```bash\ncurl 'http://localhost:8091/api/v1/team/employee/photo?personId=300000008390014'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "personId", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Foto", "content": { "application/json": { "example": {
+          "data": { "response": { "personId": "300000008390014", "photo": "BASE 64" } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "454ms", "id_transaction": "vacaciones_v1_697904dc" }
+        } } } } }
+      }
+    },
+    "/employee/vacations/summary": {
+      "get": {
+        "summary": "Resumen de vacaciones (periodos + totales)",
+        "operationId": "getVacationSummary",
+        "tags": ["Vacations"],
+        "description": "Resumen con `periodos[]` (cada uno con `autorizo` y `ver_marca`) + totales. El **rol** define el filtrado:\n\n| role | params | periodos |\n|------|--------|----------|\n| `EMPLOYEE` (default) | `personId`, `assignmentId` | **todas** las ausencias (todos los estatus) |\n| `MANAGER` / `SUBSTITUTE` | + `managerId` | solo AWAITING/SCHEDULED/COMPLETED + `ver_marca` (empalmes) poblado |\n\n**Combinaciones:**\n```bash\n# EMPLEADO\ncurl '.../employee/vacations/summary?assignmentId=300000000000201&personId=300000000000101&legalEntityId=300000002909032&role=EMPLOYEE'\n# GERENTE + mes/año\ncurl '.../employee/vacations/summary?assignmentId=...&personId=...&legalEntityId=...&role=MANAGER&managerId=300000000000102&month=07&year=2026'\n# SUPLENTE\ncurl '.../employee/vacations/summary?...&role=SUBSTITUTE&managerId=300000000000102'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "personId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "assignmentId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "legalEntityId", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "role", "in": "query", "required": false, "schema": { "type": "string", "enum": ["EMPLOYEE", "MANAGER", "SUBSTITUTE"], "default": "EMPLOYEE" } },
+          { "name": "managerId", "in": "query", "required": false, "description": "Requerido si role=MANAGER|SUBSTITUTE", "schema": { "type": "string" } },
+          { "name": "month", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "year", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Resumen con periodos", "content": { "application/json": { "example": {
+          "data": { "response": {
+            "clv_mensaje": 0, "num_diasvacaciones": "67.5", "num_adicionales": "60.5", "num_diasautorizados": "5", "des_marca": "Marca los días en el calendario sin días de descanso", "num_decision": "5", "des_config": "Configurar medios días", "num_diasporautorizar": "3", "des_mensaje": "",
+            "employeeCategoryCode": "GCP_TRAB",
+            "employeeCategory": "Trabajadores",
+            "periodos": [
+              { "fec_ini": "2026-07-14", "fec_fin": "2026-07-14", "idu_folio": "300004873078474", "num_dias": "1", "idu_estatus": 2, "nom_estatus": "Autorizada", "autorizo": "Gerente Ejemplo", "des_estatus": "SCHEDULED", "color": "#008000", "colorletra": "#FFFFFF", "color_marca": "#00CCFF", "ver_marca": [], "idu_marca": 0, "tipo": "c", "turno": "Completo", "absenceType": "Vacaciones de días adicionales", "comments": "Ajuste de fechas por viaje" },
+              { "fec_ini": "2026-08-20", "fec_fin": "2026-08-20", "idu_folio": "300004873061636", "num_dias": "1", "idu_estatus": 1, "nom_estatus": "Pendiente", "autorizo": null, "des_estatus": "AWAITING", "color": "#FFA500", "colorletra": "#000000", "color_marca": "#00CCFF", "ver_marca": [ { "num_empmarca": 90000002, "nom_empmarca": "Colaborador Ejemplo Dos", "fotoperfil": "" } ], "idu_marca": 1, "tipo": "c", "turno": "Completo", "absenceType": "Vacaciones de días adicionales", "comments": "" }
+            ],
+            "num_totalvacaciones": "75.5", "num_diasagendados": "8", "clv_mediodia": 1, "num_diasdirectivos": "2", "num_decisionanterior": "0", "num_adicionalesagregadas": "52"
+          } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "1520ms", "id_transaction": "vacaciones_v1_trace-ejemplo-001" }
+        } } } } }
+      }
+    },
+    "/notifications": {
+      "get": {
+        "summary": "Notificaciones del usuario",
+        "operationId": "getNotifications",
+        "tags": ["Notifications"],
+        "description": "Notificaciones del usuario: confirmaciones de ÉXITO de create/update/cancel (síncronos — en error NO se notifica: el error va en la respuesta del endpoint) y resultado de action (asíncrono). Cada item trae `tipo`, `titulo`, `mensaje` (en fallos lleva el motivo real de Oracle), `absenceId`, `jobId`, `leida`, `createdAt`.\n\n**Valores de `tipo`:**\n\n| Flujo | Éxito | Fallo |\n|-------|-------|-------|\n| Crear | `VACACION_CREADA` | — (error en la respuesta del POST) |\n| Aprobar/Rechazar | `VACACION_APROBADA` / `VACACION_RECHAZADA` | `ACCION_FALLIDA` |\n| Actualizar | `VACACION_ACTUALIZADA` | — (error en la respuesta del PATCH) |\n| Cancelar | `VACACION_CANCELADA` | — (error en la respuesta del POST) |\n\nSiempre devuelve las del usuario del token.\n\n```bash\ncurl 'http://localhost:8091/api/v1/notifications'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" }
+        ],
+        "responses": { "200": { "description": "Notificaciones", "content": { "application/json": { "example": {
+          "data": { "response": { "notifications": [
+            { "id": 77, "personId": "300000000000101", "tipo": "VACACION_CREADA", "titulo": "Vacaciones registradas", "mensaje": "Tu solicitud de vacaciones fue registrada correctamente.", "absenceId": "300004873082342", "jobId": "vac_create_300000000000101_1780500806709", "leida": false, "createdAt": "2026-06-03T15:33:33.095076" },
+            { "id": 76, "personId": "300000000000101", "tipo": "CREACION_FALLIDA", "titulo": "Error al registrar vacación", "mensaje": "Some dates in this absence overlap with another absence. (ANC-3405005)", "absenceId": null, "jobId": "vac_create_300000000000101_1780500639778", "leida": false, "createdAt": "2026-06-03T15:30:43.990411" },
+            { "id": 75, "personId": "300000000000101", "tipo": "VACACION_APROBADA", "titulo": "Vacaciones aprobadas", "mensaje": "Tu solicitud de vacaciones han sido aprobadas. ¡Disfruta tu descanso!", "absenceId": "300004873061510", "jobId": null, "leida": false, "createdAt": "2026-06-03T15:20:10.000000" },
+            { "id": 74, "personId": "300000000000101", "tipo": "VACACION_RECHAZADA", "titulo": "Vacaciones rechazadas", "mensaje": "Tu solicitud de vacaciones han sido rechazadas. Contacta a tu gerente para más información.", "absenceId": "300004873084245", "jobId": null, "leida": false, "createdAt": "2026-06-03T15:18:02.000000" },
+            { "id": 73, "personId": "300000000000101", "tipo": "VACACION_ACTUALIZADA", "titulo": "Vacaciones actualizadas", "mensaje": "Tu solicitud de vacaciones fueron actualizadas correctamente.", "absenceId": "300004873082342", "jobId": "vac_update_300004873082342_1780539592293", "leida": true, "createdAt": "2026-06-03T15:10:00.000000" },
+            { "id": 72, "personId": "300000000000101", "tipo": "VACACION_CANCELADA", "titulo": "Vacaciones canceladas", "mensaje": "Tu solicitud de vacaciones fue cancelada correctamente.", "absenceId": "300004873064162", "jobId": "vac_cancel_300004873064162_1780504523538", "leida": true, "createdAt": "2026-06-03T15:05:00.000000" }
+          ], "total": 6 } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "173ms", "id_transaction": "vacaciones_v1_94775130" }
+        } } } } }
+      }
+    },
+    "/notifications/read": {
+      "patch": {
+        "summary": "Marcar notificaciones como leídas",
+        "operationId": "markNotificationsRead",
+        "tags": ["Notifications"],
+        "description": "Marca como leídas las notificaciones del usuario del token: todas, o solo la indicada en `id`.\n```bash\ncurl -X PATCH 'http://localhost:8091/api/v1/notifications/read?id=12'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "id", "in": "query", "required": false, "description": "Id de una notificación (solo esa). Sin id se marcan todas.", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Marcadas", "content": { "application/json": { "example": {
+          "data": { "personId": "300000000000101", "markedAsRead": 1, "status": "SUCCESS" },
+          "meta": { "status": "SUCCESS", "time_elapsed": "624ms", "id_transaction": "vacaciones_v1_296afd60" }
+        } } } } }
+      }
+    },
+    "/vacations/balance/add": {
+      "post": {
+        "summary": "Agregar días adicionales al balance",
+        "operationId": "addBalanceDays",
+        "tags": ["Vacations"],
+        "description": "Agrega días adicionales al plan de acumulación en Oracle HCM. La respuesta va envuelta en el envelope estándar `data.response` + `meta`.\n\n**Límite: 1 asignación por día (día natural MX) por colaborador.** Oracle procesa el archivo de acumulación una vez al día; si ya hubo una asignación hoy para ese `num_empleado`, el endpoint responde **409** y NO llama a Oracle. El gerente que asigna (`num_gerente`) lo toma bapi del token.\n```bash\ncurl -X POST 'http://localhost:8091/api/v1/vacations/balance/add' -H 'Content-Type: application/json' -d '{\"personId\":\"300000000000105\",\"personNumber\":\"90000002\",\"assignmentNumber\":\"E90000002\",\"planName\":\"Plan Vacaciones Dias Adicionales\",\"value\":\"1\",\"idu_motivo\":4,\"des_motivo\":\"Otro\",\"des_otromotivo\":\"hola 2\"}'\n```",
+        "parameters": [ { "$ref": "#/components/parameters/TraceId" } ],
+        "requestBody": { "required": true, "content": { "application/json": {
+          "schema": { "$ref": "#/components/schemas/BalanceAddRequest" },
+          "example": { "personId": "300000000000105", "personNumber": "90000002", "assignmentNumber": "E90000002", "planName": "Plan Vacaciones Dias Adicionales", "value": "1", "idu_motivo": 4, "des_motivo": "Otro", "des_otromotivo": "hola 2" }
+        } } },
+        "responses": {
+          "200": { "description": "Días asignados", "content": { "application/json": { "example": {
+            "data": { "response": { "success": true, "message": "Días adicionales asignados correctamente.", "personNumber": "90000002", "value": 1, "planName": "Plan Vacaciones Dias Adicionales", "correlation_id": "dd8bc599-ed35-4ceb-8e7b-3d37dbd45c59" } },
+            "meta": { "status": "SUCCESS", "time_elapsed": "280ms", "id_transaction": "vacaciones_v1_e6f28970-5f6b-11f1-82e8-52957b9be301" }
+          } } } },
+          "409": { "description": "Ya se asignaron días adicionales hoy para este colaborador (límite 1/día MX). NO se llamó a Oracle. Respuesta cruda (sin envelope).", "content": { "application/json": { "example": {
+            "success": false, "code": "DAILY_LIMIT_EXCEEDED", "message": "Ya se asignaron días adicionales hoy para este colaborador. Intenta de nuevo mañana.", "ultima_asignacion": "2026-06-04T10:15:00"
+          } } } }
+        }
+      }
+    },
+    "/vacations/action/status/{jobId}": {
+      "get": {
+        "summary": "Estado de un job asíncrono (polling)",
+        "operationId": "getActionStatus",
+        "tags": ["Jobs"],
+        "description": "Polling del estado del job de `PATCH /vacations/action` (único flujo asíncrono con job), usando el `jobId` que devolvió el flujo. Estados: `PROCESSING`, `SUCCESS`, `FAILED`. Lee `log_vacation_action_jobs` (404 si el job no existe o expiró).\n```bash\ncurl 'http://localhost:8091/api/v1/vacations/action/status/vac_action_300004873061510_1780504523538'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "jobId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Estado del job (los campos van directo en data, no en data.response)", "content": { "application/json": { "example": {
+            "data": { "jobId": "vac_action_300004873061510_1780504523538", "absenceId": "300004873061510", "personId": "300000000000102", "action": "APPROVE", "status": "SUCCESS", "message": "Vacaciones aprobadas por el gerente.", "errorDetail": null, "createdAt": "2026-06-03T15:20:00", "updatedAt": "2026-06-03T15:20:35" },
+            "meta": { "status": "SUCCESS", "time_elapsed": "45ms", "id_transaction": "vacaciones_v1_..." }
+          } } } },
+          "404": { "description": "Job no encontrado o expirado", "content": { "application/json": { "example": {
+            "data": { "jobId": "vac_action_...", "status": "NOT_FOUND", "message": "El job no existe o ha expirado." },
+            "meta": { "status": "NOT_FOUND", "time_elapsed": "12ms", "id_transaction": "vacaciones_v1_..." }
+          } } } }
+        }
+      }
+    },
+    "/employee/substitutes": {
+      "get": {
+        "summary": "Listar suplentes (paginado)",
+        "operationId": "getAllSubstitutes",
+        "tags": ["Substitutes"],
+        "description": "Lista paginada de suplentes.\n```bash\ncurl 'http://localhost:8091/api/v1/employee/substitutes?page=1&size=100'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "page", "in": "query", "required": false, "schema": { "type": "integer", "default": 1 } },
+          { "name": "size", "in": "query", "required": false, "schema": { "type": "integer", "default": 10 } }
+        ],
+        "responses": { "200": { "description": "Suplentes paginados", "content": { "application/json": { "example": {
+          "data": { "response": { "data": [ { "id": 12, "numEmpleado": "90000001", "personId": "300000000000101", "nombrePersona": "Colaborador Ejemplo", "fechaAlta": "2026-04-14", "fechaFin": "2026-07-23", "assignmentIdGerente": "300000000000104", "personIdGerente": "300000000000102", "puesto": "ARQUITECTO DE SOFTWARE", "status": true } ], "pagination": { "page": 1, "size": 100, "total": 2, "totalPages": 1 } } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "263ms", "id_transaction": "vacaciones_v1_54ff2320" }
+        } } } } }
+      },
+      "post": {
+        "summary": "Crear suplente",
+        "operationId": "addSubstitute",
+        "tags": ["Substitutes"],
+        "description": "Registra un suplente. `personId` (PersonId largo de Oracle, tomado de `/workers/search`) es OBLIGATORIO — sin él responde 400; `numEmpleado` lleva el número corto. `fechaFin: null` = permanente. Incluye `puesto`. El gerente (`personIdGerente`) lo asigna bapi con el usuario del token.\n```bash\ncurl -X POST 'http://localhost:8091/api/v1/employee/substitutes' -H 'Content-Type: application/json' -d '{\"numEmpleado\":\"90000001\",\"personId\":\"300000000000101\",\"nombrePersona\":\"Colaborador Ejemplo\",\"fechaAlta\":\"2026-04-14\",\"fechaFin\":\"2026-07-23\",\"puesto\":\"ARQUITECTO DE SOFTWARE\",\"assignmentIdGerente\":\"300000000000104\"}'\n```",
+        "parameters": [ { "$ref": "#/components/parameters/TraceId" } ],
+        "requestBody": { "required": true, "content": { "application/json": {
+          "schema": { "$ref": "#/components/schemas/SubstituteRequest" },
+          "example": { "numEmpleado": "90000001", "personId": "300000000000101", "nombrePersona": "Colaborador Ejemplo", "fechaAlta": "2026-04-14", "fechaFin": "2026-07-23", "puesto": "ARQUITECTO DE SOFTWARE", "assignmentIdGerente": "300000000000104" }
+        } } },
+        "responses": { "201": { "description": "Registrado", "content": { "application/json": { "example": {
+          "data": { "response": { "status": "201", "message": "Suplente registrado correctamente", "data": { "numEmpleado": "90000001", "personId": "300000000000101", "nombrePersona": "Colaborador Ejemplo", "assignmentIdGerente": "300000000000104", "personIdGerente": "300000000000102", "puesto": "ARQUITECTO DE SOFTWARE" } } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "575ms", "id_transaction": "vacaciones_v1_39bf6de0" }
+        } } } } }
+      }
+    },
+    "/employee/substitutes/manager/{personIdGerente}": {
+      "get": {
+        "summary": "Suplentes por gerente",
+        "operationId": "getSubstitutesByManager",
+        "tags": ["Substitutes"],
+        "description": "Suplentes de un gerente.\n```bash\ncurl 'http://localhost:8091/api/v1/employee/substitutes/manager/300000000000102'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "personIdGerente", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "page", "in": "query", "required": false, "schema": { "type": "integer", "default": 1 } },
+          { "name": "size", "in": "query", "required": false, "schema": { "type": "integer", "default": 10 } }
+        ],
+        "responses": { "200": { "description": "Suplentes del gerente", "content": { "application/json": { "example": {
+          "data": { "response": { "data": [ { "id": 12, "numEmpleado": "90000001", "personId": "300000000000101", "nombrePersona": "Colaborador Ejemplo", "fechaAlta": "2026-04-14", "fechaFin": "2026-07-23", "assignmentIdGerente": "300000000000104", "personIdGerente": "300000000000102", "puesto": "ARQUITECTO DE SOFTWARE", "status": true } ], "pagination": { "page": 1, "size": 100, "total": 2, "totalPages": 1 } } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "506ms", "id_transaction": "vacaciones_v1_439aed80" }
+        } } } } }
+      }
+    },
+    "/employee/substitutes/{id}": {
+      "get": {
+        "summary": "Suplente por ID",
+        "operationId": "getSubstituteById",
+        "tags": ["Substitutes"],
+        "description": "```bash\ncurl 'http://localhost:8091/api/v1/employee/substitutes/3'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Suplente", "content": { "application/json": { "example": {
+          "data": { "response": { "id": 3, "numEmpleado": "90000002", "personId": "300000000000105", "nombrePersona": "Cristian", "fechaAlta": "2026-05-28", "fechaFin": "2026-06-28", "assignmentIdGerente": "300000000000104", "personIdGerente": "300000000000102", "puesto": null, "status": true } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "98ms", "id_transaction": "vacaciones_v1_07722697" }
+        } } } }, "404": { "description": "No encontrado" } }
+      },
+      "patch": {
+        "summary": "Actualizar suplente (fecha fin / estatus)",
+        "operationId": "patchSubstitute",
+        "tags": ["Substitutes"],
+        "description": "Actualiza `fecha_fin` (null = permanente) y/o `status` (true/false).\n```bash\ncurl -X PATCH 'http://localhost:8091/api/v1/employee/substitutes/6' -H 'Content-Type: application/json' -d '{\"fecha_fin\":\"2026-06-23\"}'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": {
+          "schema": { "$ref": "#/components/schemas/SubstitutePatch" },
+          "example": { "fecha_fin": "2026-06-23" }
+        } } },
+        "responses": { "200": { "description": "Actualizado", "content": { "application/json": { "example": {
+          "data": { "response": { "status": "200", "message": "Suplente actualizado correctamente", "data": { "id": 6, "updated": { "fecha_fin": "2026-06-23", "status": true } } } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "213ms", "id_transaction": "vacaciones_v1_cad10783" }
+        } } } } }
+      },
+      "delete": {
+        "summary": "Eliminar suplente",
+        "operationId": "deleteSubstitute",
+        "tags": ["Substitutes"],
+        "description": "```bash\ncurl -X DELETE 'http://localhost:8091/api/v1/employee/substitutes/6'\n```",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Eliminado", "content": { "application/json": { "example": {
+          "data": { "response": { "status": "200", "message": "Suplente eliminado correctamente", "data": { "id": 6 } } },
+          "meta": { "status": "SUCCESS", "time_elapsed": "172ms", "id_transaction": "vacaciones_v1_191cbd20" }
+        } } } } }
+      }
+    },
+    "/reports/general": {
+      "get": {
+        "summary": "Reporte general de vacaciones (18 columnas)",
+        "operationId": "getReportGeneral",
+        "tags": [
+          "Reports"
+        ],
+        "description": "Reporte BI Publisher al corte `date` (hoy o anterior). Filtros opcionales con los OrganizationId de /catalog/*. Paginado con limit/offset; `hasMore` indica si hay otra página.\n```bash\ncurl 'http://localhost:8091/api/v1/reports/general?date=2026-11-20&companyId=300000002909032&limit=50&offset=0'\n```",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          },
+          {
+            "name": "date",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "companyId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "directionId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "departmentId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Página del reporte",
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "response": {
+                      "reporte": [
+                        {
+                          "employeeNumber": "90000001",
+                          "personNumber": "90000001",
+                          "name": "NOMBRE DEL COLABORADOR",
+                          "hireDate": "2021-04-14",
+                          "seniorityDate": "2021-04-14",
+                          "company": "COPPEL SA DE CV",
+                          "direction": "DIRECCION DE TI",
+                          "department": "06 DESARROLLO DE SOLUCIONES DE TI XIII",
+                          "decisionDays": 14,
+                          "executiveDays": 0,
+                          "additionalDays": 0,
+                          "previousDays": 2,
+                          "decisionUsed": 4,
+                          "executiveUsed": 0,
+                          "additionalUsed": 0,
+                          "previousUsed": 0,
+                          "scheduledDays": 3,
+                          "remainingDays": 9
+                        }
+                      ],
+                      "limit": 50,
+                      "offset": 0,
+                      "hasMore": false,
+                      "clv_mensaje": "0",
+                      "des_mensaje": ""
+                    }
+                  },
+                  "meta": {
+                    "status": "SUCCESS",
+                    "time_elapsed": "3200ms",
+                    "id_transaction": "vacaciones_v1_3a4b5c6d"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Parámetros inválidos"
+          }
+        }
+      }
+    },
+    "/reports/general/export": {
+      "get": {
+        "summary": "Exportar reporte general (archivo completo)",
+        "operationId": "exportReportGeneral",
+        "tags": [
+          "Reports"
+        ],
+        "description": "Descarga el reporte completo como archivo (sin paginar). BI Publisher genera el archivo y se devuelve binario con `Content-Disposition: attachment`.\n```bash\ncurl -o Vacaciones.csv 'http://localhost:8091/api/v1/reports/general/export?date=2026-11-20&format=csv'\n```",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          },
+          {
+            "name": "date",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "companyId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "directionId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "departmentId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "csv",
+                "xlsx"
+              ],
+              "default": "csv"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Archivo del reporte",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Parámetros inválidos"
+          }
+        }
+      }
+    },
+    "/reports/terminations": {
+      "get": {
+        "summary": "Reporte de vacaciones pendientes de bajas (7 columnas)",
+        "operationId": "getReportTerminations",
+        "tags": [
+          "Reports"
+        ],
+        "description": "Reporte BI Publisher de bajas. Filtra por `employeeNumber` o por rango `startDate`/`endDate` (no ambos). Paginado.\n```bash\ncurl 'http://localhost:8091/api/v1/reports/terminations?startDate=2026-01-01&endDate=2026-11-20&limit=50'\n```",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          },
+          {
+            "name": "employeeNumber",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "startDate",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "endDate",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Página del reporte",
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "response": {
+                      "reporte": [
+                        {
+                          "employeeNumber": "90000003",
+                          "name": "NOMBRE DEL COLABORADOR",
+                          "pendingDays": 22,
+                          "position": "ANALISTA DE SOPORTE",
+                          "department": "06 OPERACION DE MESA DE AYUDA",
+                          "region": "01 - CULIACAN",
+                          "terminationDate": "14/11/2026"
+                        }
+                      ],
+                      "limit": 50,
+                      "offset": 0,
+                      "hasMore": false,
+                      "clv_mensaje": "0",
+                      "des_mensaje": ""
+                    }
+                  },
+                  "meta": {
+                    "status": "SUCCESS",
+                    "time_elapsed": "2100ms",
+                    "id_transaction": "vacaciones_v1_7e8f9a0b"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Parámetros inválidos"
+          }
+        }
+      }
+    },
+    "/reports/terminations/export": {
+      "get": {
+        "summary": "Exportar reporte de bajas (archivo completo)",
+        "operationId": "exportReportTerminations",
+        "tags": [
+          "Reports"
+        ],
+        "description": "Descarga el reporte completo como archivo (sin paginar). BI Publisher genera el archivo y se devuelve binario con `Content-Disposition: attachment`.\n```bash\ncurl -o Bajas.csv 'http://localhost:8091/api/v1/reports/terminations/export?startDate=2026-01-01&endDate=2026-11-20'\n```",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          },
+          {
+            "name": "employeeNumber",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "startDate",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "endDate",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "csv",
+                "xlsx"
+              ],
+              "default": "csv"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Archivo del reporte",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Parámetros inválidos"
+          }
+        }
+      }
+    },
+    "/portal/permissions": {
+      "get": {
+        "summary": "Permisos de Liquidaciones activos",
+        "operationId": "getPortalPermissions",
+        "tags": [
+          "Portal"
+        ],
+        "description": "Lista de colaboradores con rol LIQUIDACIONES. Requiere TERMINATION_GRANTS_WRITE.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lista de permisos",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sesión inválida o token no aceptado"
+          },
+          "403": {
+            "description": "Sin permiso para esta opción"
+          }
+        }
+      }
+    },
+    "/portal/permissions/{numEmpleado}": {
+      "put": {
+        "summary": "Alta o cambio de permiso de Liquidaciones",
+        "operationId": "putPortalPermission",
+        "tags": [
+          "Portal"
+        ],
+        "description": "Requiere TERMINATION_GRANTS_WRITE. El rol siempre queda LIQUIDACIONES; otorgadoPor es el usuario de la sesión. 400 si es el propio usuario; 403 si el destino es ADMIN_PERSONAL.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          },
+          {
+            "name": "numEmpleado",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,50}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "puedeVerBajas"
+                ],
+                "properties": {
+                  "puedeVerBajas": {
+                    "type": "boolean"
+                  },
+                  "nombrePersona": {
+                    "type": "string",
+                    "maxLength": 255
+                  },
+                  "personId": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Permiso guardado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Datos inválidos"
+          },
+          "401": {
+            "description": "Sesión inválida o token no aceptado"
+          },
+          "403": {
+            "description": "Sin permiso para esta opción"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Baja de permiso de Liquidaciones",
+        "operationId": "deletePortalPermission",
+        "tags": [
+          "Portal"
+        ],
+        "description": "Requiere TERMINATION_GRANTS_WRITE. Mismas reglas que PUT. 404 si no tiene permiso activo.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          },
+          {
+            "name": "numEmpleado",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,50}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Permiso retirado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Sin permiso activo"
+          },
+          "401": {
+            "description": "Sesión inválida o token no aceptado"
+          },
+          "403": {
+            "description": "Sin permiso para esta opción"
+          }
+        }
+      }
+    },
+    "/guidelines/metadata": {
+      "get": {
+        "summary": "Metadata de los lineamientos vigentes",
+        "operationId": "getGuidelinesMetadata",
+        "tags": [
+          "Guidelines"
+        ],
+        "description": "Nombre, tamaño, versión y fecha del PDF vigente. existe=false si aún no se publica. Cualquier colaborador con sesión.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Metadata",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sesión inválida o token no aceptado"
+          },
+          "403": {
+            "description": "Sin permiso para esta opción"
+          }
+        }
+      }
+    },
+    "/guidelines": {
+      "get": {
+        "summary": "PDF de lineamientos",
+        "operationId": "getGuidelinesFile",
+        "tags": [
+          "Guidelines"
+        ],
+        "description": "PDF vigente (Content-Disposition inline, ETag con la versión). Cualquier colaborador con sesión.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PDF",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Aún no se publica"
+          },
+          "401": {
+            "description": "Sesión inválida o token no aceptado"
+          },
+          "403": {
+            "description": "Sin permiso para esta opción"
+          }
+        }
+      },
+      "put": {
+        "summary": "Publicar lineamientos",
+        "operationId": "putGuidelines",
+        "tags": [
+          "Guidelines"
+        ],
+        "description": "Requiere GUIDELINES_WRITE. PDF de máximo 20 MB. If-Match con la versión vigente (omitir solo en la primera carga); 412 si otra persona ya lo actualizó.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-file-name",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/pdf": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Documento publicado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Archivo inválido"
+          },
+          "412": {
+            "description": "Versión desactualizada"
+          },
+          "401": {
+            "description": "Sesión inválida o token no aceptado"
+          },
+          "403": {
+            "description": "Sin permiso para esta opción"
+          }
+        }
+      }
+    },
+    "/integrations/liquidaciones/{employeeNumber}/pending-days": {
+      "get": {
+        "summary": "Días pendientes del excolaborador (RF26)",
+        "operationId": "getLiquidacionPendingDays",
+        "tags": [
+          "Integrations"
+        ],
+        "description": "Para el Sistema de Liquidaciones (sistema a sistema). Saldo NO gozado a la fecha de baja: aniversario cumplido + periodos anteriores dentro de 18 meses desde su generación + días adicionales; sin Beneficio Directivo. 404 si el número no tiene una baja activa.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          },
+          {
+            "name": "employeeNumber",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,30}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Días pendientes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Sin baja activa"
+          }
+        }
+      }
+    },
+    "/vacations/escalated": {
+      "get": {
+        "summary": "Solicitudes escaladas al N+2 (RF27)",
+        "operationId": "getEscalatedRequests",
+        "tags": [
+          "Vacations"
+        ],
+        "description": "Solicitudes PENDIENTES de colaboradores que son suplentes activos de su propio jefe directo (N+1), para que las atienda el jefe de ese jefe (N+2). El N+2 es el usuario del token. Se aprueban con PATCH /vacations/action (bapi resuelve el firmante N+1).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          },
+          {
+            "name": "assignmentId",
+            "in": "query",
+            "required": true,
+            "description": "AssignmentId del N+2",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lista de solicitudes escaladas",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sesión inválida"
+          }
+        }
+      }
+    },
+    "/catalog/legal-employers": {
+      "get": {
+        "summary": "Catálogo de empresas (combo Empresa de Reportes)",
+        "operationId": "getCatalogLegalEmployers",
+        "tags": [
+          "Catalog"
+        ],
+        "description": "Empresas de México desde Oracle HCM legalEmployersLov (LegislationCode='MX'). El `id` es el OrganizationId que recibe el reporte en P_EMPRESA.\n```bash\ncurl 'http://localhost:8091/api/v1/catalog/legal-employers'\n```",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lista de empresas",
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "response": {
+                      "catalogo": [
+                        {
+                          "id": "300000002909032",
+                          "name": "COPPEL SA DE CV"
+                        }
+                      ],
+                      "clv_mensaje": "0",
+                      "des_mensaje": ""
+                    }
+                  },
+                  "meta": {
+                    "status": "SUCCESS",
+                    "time_elapsed": "450ms",
+                    "id_transaction": "vacaciones_v1_0c1a2b3d"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/catalog/directions": {
+      "get": {
+        "summary": "Catálogo de direcciones (combo Dirección de Reportes)",
+        "operationId": "getCatalogDirections",
+        "tags": [
+          "Catalog"
+        ],
+        "description": "Direcciones desde Oracle HCM departments (todas las páginas). `companyId` reservado para la cascada: Oracle no expone la relación con la empresa, hoy se devuelve el catálogo completo.\n```bash\ncurl 'http://localhost:8091/api/v1/catalog/directions?companyId=300000002909032'\n```",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          },
+          {
+            "name": "companyId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lista de direcciones",
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "response": {
+                      "catalogo": [
+                        {
+                          "id": "300000000000301",
+                          "name": "06 DESARROLLO DE SOLUCIONES DE TI XIII"
+                        }
+                      ],
+                      "clv_mensaje": "0",
+                      "des_mensaje": ""
+                    }
+                  },
+                  "meta": {
+                    "status": "SUCCESS",
+                    "time_elapsed": "1200ms",
+                    "id_transaction": "vacaciones_v1_1d2e3f4a"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/catalog/departments": {
+      "get": {
+        "summary": "Catálogo de departamentos (combo Departamento de Reportes)",
+        "operationId": "getCatalogDepartments",
+        "tags": [
+          "Catalog"
+        ],
+        "description": "Departamentos desde Oracle HCM organizations (ClassificationCode=DEPARTMENT, todas las páginas). `companyId` / `directionId` reservados para la cascada.\n```bash\ncurl 'http://localhost:8091/api/v1/catalog/departments?companyId=300000002909032&directionId=300000000000301'\n```",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceId"
+          },
+          {
+            "name": "companyId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "directionId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lista de departamentos",
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "response": {
+                      "catalogo": [
+                        {
+                          "id": "300003086341901",
+                          "name": "06 DESARROLLO DE TECNOLOGIA ENFOCADA AL CLIENTE I"
+                        }
+                      ],
+                      "clv_mensaje": "0",
+                      "des_mensaje": ""
+                    }
+                  },
+                  "meta": {
+                    "status": "SUCCESS",
+                    "time_elapsed": "1500ms",
+                    "id_transaction": "vacaciones_v1_2e3f4a5b"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "responses": {
+      "BadRequest": { "description": "Parámetros, JSON, rol o valores inválidos", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } } },
+      "Forbidden": { "description": "El recurso no pertenece al usuario o no tiene permiso", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } } },
+      "NotFound": { "description": "Empleado, ausencia, suplente o job inexistente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } } },
+      "Conflict": { "description": "Estado no editable, duplicado o límite funcional", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } } },
+      "DownstreamError": { "description": "Error propagado desde BAPI/SAPI/Oracle", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } } },
+      "ServiceUnavailable": { "description": "Servicio dependiente no disponible", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } } },
+      "GatewayTimeout": { "description": "Timeout del servicio dependiente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } } }
+    },
+    "parameters": {
+      "TraceId": {
+        "name": "x-trace-id", "in": "header", "required": false,
+        "description": "ID de traza para correlación de logs. Si no se envía, se genera uno.",
+        "schema": { "type": "string", "example": "trace-ejemplo-001" }
+      }
+    },
+    "schemas": {
+      "ErrorDetail": {
+        "type": "object",
+        "required": ["id", "code", "title", "message", "description"],
+        "properties": {
+          "traceId": { "type": "string", "nullable": true },
+          "oracleStatus": { "oneOf": [ { "type": "integer" }, { "type": "string" } ], "nullable": true },
+          "oracleResponse": { "nullable": true },
+          "id": { "type": "string", "example": "API-007" },
+          "code": { "type": "integer", "example": 4007 },
+          "title": { "type": "string", "example": "INTERNAL_ERROR" },
+          "message": { "type": "string" },
+          "description": { "type": "string" }
+        }
+      },
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": ["data", "meta"],
+        "properties": {
+          "data": { "type": "object", "properties": { "response": { "type": "object", "properties": { "error": { "$ref": "#/components/schemas/ErrorDetail" } } } } },
+          "meta": { "type": "object", "properties": { "status": { "type": "string", "example": "ERROR" }, "time_elapsed": { "type": "string" }, "id_transaction": { "type": "string" } } }
+        }
+      },
+      "VacationDay": {
+        "type": "object",
+        "required": ["PersonAbsenceEntryDetailId", "PersonAbsenceEntryId", "AbsenceDate", "AbsenceDatetime", "AbsenceEndDatetime", "Duration", "StartTime", "EndTime", "type"],
+        "properties": {
+          "PersonAbsenceEntryDetailId": { "type": "integer", "format": "int64", "nullable": true },
+          "PersonAbsenceEntryId": { "type": "integer", "format": "int64", "nullable": true },
+          "AbsenceDate": { "type": "string", "format": "date", "nullable": true },
+          "AbsenceDatetime": { "type": "string", "format": "date-time", "nullable": true },
+          "AbsenceEndDatetime": { "type": "string", "format": "date-time", "nullable": true },
+          "Duration": { "type": "number", "nullable": true },
+          "StartTime": { "type": "string", "nullable": true },
+          "EndTime": { "type": "string", "nullable": true },
+          "type": { "type": "string", "enum": ["Completo", "Matutino", "Vespertino"] }
+        }
+      },
+      "VacationDetailItem": {
+        "type": "object",
+        "required": ["days"],
+        "properties": {
+          "des_comentario": { "type": "string" },
+          "fec_fin": { "type": "string" },
+          "fec_ini": { "type": "string" },
+          "num_dias": { "type": "string" },
+          "idu_estatus": { "oneOf": [{ "type": "integer" }, { "type": "string" }] },
+          "des_estatus": { "type": "string" },
+          "color": { "type": "string" },
+          "colorletra": { "type": "string" },
+          "color_gerente": { "type": "string" },
+          "idu_folio": { "type": "integer", "format": "int64" },
+          "fec_estatus": { "type": "string" },
+          "num_gerente": { "type": "string" },
+          "idu_autorizo": { "type": "integer" },
+          "nom_gerente": { "type": "string" },
+          "days": { "type": "array", "items": { "$ref": "#/components/schemas/VacationDay" } }
+        }
+      },
+      "ManagerVacationDetailResponse": {
+        "type": "object",
+        "required": ["detalle"],
+        "properties": {
+          "clv_mensaje": { "type": "integer" },
+          "num_diasporautorizar": { "type": "number" },
+          "des_mensaje": { "type": "string" },
+          "num_diasvacaciones": { "type": "number" },
+          "num_adicionales": { "type": "number" },
+          "num_diasautorizados": { "type": "number" },
+          "num_decision": { "type": "number" },
+          "detalle": { "type": "array", "items": { "$ref": "#/components/schemas/VacationDetailItem" } },
+          "empalmes": { "type": "array", "items": { "type": "object" } },
+          "num_adicionalesagregadas": { "type": "number" },
+          "des_nota": { "type": "string" }
+        }
+      },
+      "VacationDetailsEnvelope": {
+        "type": "object",
+        "required": ["data", "meta"],
+        "properties": {
+          "data": {
+            "type": "object",
+            "required": ["response"],
+            "properties": {
+              "response": {
+                "oneOf": [
+                  { "type": "array", "items": { "$ref": "#/components/schemas/VacationDetailItem" } },
+                  { "$ref": "#/components/schemas/ManagerVacationDetailResponse" }
+                ]
+              }
+            }
+          },
+          "meta": { "type": "object" }
+        }
+      },
+      "VacationRequest": {
+        "type": "object",
+        "required": ["assignmentId", "legalEntityId", "absenceTypeId", "dates"],
+        "properties": {
+          "assignmentId": { "type": "string", "example": "300000000000201" },
+          "legalEntityId": { "type": "string", "example": "300000002909032" },
+          "absenceTypeId": { "type": "string", "example": "300004866557268" },
+          "comments": { "type": "string", "description": "Comentario opcional" },
+          "employeeName": { "type": "string", "description": "Nombre del colaborador usado en notificaciones." },
+          "dates": { "type": "array", "items": { "$ref": "#/components/schemas/DateItem" } }
+        }
+      },
+      "VacationUpdateRequest": {
+        "type": "object",
+        "required": ["absenceId", "comments", "dates"],
+        "properties": {
+          "absenceId": { "type": "string", "example": "300004873082342" },
+          "comments": { "type": "string", "description": "Obligatorio (se guarda en Oracle)" },
+          "dates": { "type": "array", "items": { "$ref": "#/components/schemas/DateItem" } }
+        }
+      },
+      "DateItem": {
+        "type": "object",
+        "properties": {
+          "date": { "type": "string", "format": "date", "example": "2026-08-20" },
+          "duration": { "type": "number", "description": "1=completo, 0.5=medio día", "example": 1 },
+          "tipo": { "type": "string", "description": "c=completo, m=matutino, v=vespertino", "example": "c" },
+          "turno": { "type": "string", "example": "Completo" }
+        }
+      },
+      "VacationAction": {
+        "type": "object",
+        "required": ["absenceId", "action"],
+        "properties": {
+          "absenceId": { "type": "string", "example": "300004873061510" },
+          "action": { "type": "string", "enum": ["APPROVE", "REJECT"] },
+          "comments": { "type": "string" }
+        }
+      },
+      "CancelItem": {
+        "type": "object",
+        "required": ["absenceId"],
+        "properties": {
+          "absenceId": { "type": "string" },
+          "des_comentario": { "type": "string" }
+        }
+      },
+      "SubstituteRequest": {
+        "type": "object",
+        "required": ["numEmpleado", "personId", "nombrePersona", "fechaAlta"],
+        "properties": {
+          "numEmpleado": { "type": "string", "description": "Número de empleado corto (PersonNumber)" },
+          "personId": { "type": "string", "description": "PersonId largo de Oracle (de /workers/search). OBLIGATORIO" },
+          "nombrePersona": { "type": "string" },
+          "fechaAlta": { "type": "string", "format": "date" },
+          "fechaFin": { "type": "string", "format": "date", "nullable": true, "description": "null = permanente" },
+          "puesto": { "type": "string" },
+          "assignmentIdGerente": { "type": "string" }
+        }
+      },
+      "SubstitutePatch": {
+        "type": "object",
+        "properties": {
+          "fecha_fin": { "type": "string", "format": "date", "nullable": true, "description": "null = permanente" },
+          "status": { "type": "boolean", "description": "Activa/desactiva el suplente" }
+        }
+      },
+      "BalanceAddRequest": {
+        "type": "object",
+        "required": ["personNumber", "planName", "assignmentNumber", "value"],
+        "properties": {
+          "personId": { "type": "string" },
+          "personNumber": { "type": "string" },
+          "assignmentNumber": { "type": "string" },
+          "planName": { "type": "string" },
+          "value": { "type": "string", "description": "Días a agregar" },
+          "idu_motivo": { "type": "integer", "description": "ID del catálogo de motivos" },
+          "des_motivo": { "type": "string" },
+          "des_otromotivo": { "type": "string", "description": "Texto libre cuando idu_motivo=4 (Otro)" }
+        }
+      }
+    }
+  }
+}

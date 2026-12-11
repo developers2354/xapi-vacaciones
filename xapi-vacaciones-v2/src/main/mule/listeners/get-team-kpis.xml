@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        XAPI - KPIs de Estructura Organizacional
+          GET /api/v1/team/kpis?managerId={personId}
+        Respuesta: { data: { response: { kpis: { total, activos, enVacaciones, proximas7d, asOf } } } }
+        Si aún no hay foto para el gerente: kpis = null y clv_mensaje = "1" (la pantalla muestra guiones).
+        Exige token (security/caller.xml); bapi valida que sea el gerente propio o uno suplido.
+    -->
+    <flow name="xapi-get-team-kpis-flow" doc:id="xapi-kpis-flow-001">
+        <set-variable value="#[now()]" doc:name="Set StartDate" doc:id="xapi-kpis-start-001" variableName="startDate" />
+        <set-variable value="#[attributes.headers['x-trace-id'] default correlationId]" doc:name="Set TraceId" doc:id="xapi-kpis-trace-001" variableName="traceId" />
+        <try doc:name="Try BAPI" doc:id="xapi-kpis-try-001">
+            <http:request method="GET" doc:name="GET BAPI team/kpis" doc:id="xapi-kpis-request-001"
+                config-ref="HTTP_Request_BAPI" path="/team/kpis">
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+{ "managerId" : (attributes.queryParams.managerId default "") as String }]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <ee:transform doc:name="Wrap Response" doc:id="xapi-kpis-wrap-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+var k = if (payload is Object) payload else null
+---
+wrap({
+    "kpis"        : if (k == null) null else (k - "managerId"),
+    "clv_mensaje" : if (k == null) "1" else "0",
+    "des_mensaje" : if (k == null) "Aún no hay indicadores para esta estructura." else ""
+}, vars.startDate, vars.traceId)]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+    </flow>
+
+</mule>

@@ -1,0 +1,343 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        XAPI - GET /api/v1/employee/vacations/summary?personId={personId}&assignmentId={assignmentId}
+        Capa de experiencia: resumen agregado de vacaciones del colaborador.
+
+        OPTIMIZACIÓN v2:
+        - El XAPI ya no recalcula diasAgendados/diasPorAutorizar/diasAutorizados.
+          Esos valores vienen calculados del BAPI (que usa single-pass reduce).
+        - El XAPI solo calcula los totales de TIPOS de vacaciones (diasAdicionales,
+          diasAntiguedad, etc.) usando el resultado de /vacations/types.
+        - DataWeave: 4 filter separados sobre types → 1 single-pass reduce.
+        - Se agregan timings [TIMING] para medir: BAPI summary, BAPI types, procesamiento DW.
+
+        Flujo paralelo (scatter-gather):
+          ├─ BAPI /employee/{personId}/vacations/summary  → periodos + contadores agendados
+          └─ BAPI /vacations/types                        → tipos de vacaciones disponibles
+    -->
+    <flow name="xapi-get-vacation-summary-flow" doc:id="xapi-get-vacation-summary-001">
+
+        <!-- Listener propio eliminado: ahora entra por xapi-vacaciones-main (APIKit) para que apliquen las políticas de API Manager. -->
+
+        <set-variable value="#[now()]" doc:name="Set StartDate" doc:id="xapi-vsum-startdate-001" variableName="startDate" />
+        <set-variable value="#[attributes.headers['x-trace-id'] default correlationId]" doc:name="Set TraceId" doc:id="xapi-vsum-traceid-001" variableName="traceId" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="xapi-log-start-vsum-001"
+            message='#["Executing | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | personId=" ++ (attributes.queryParams.personId default "")]' />
+
+        <set-variable variableName="personId"
+            value="#[attributes.queryParams.personId default '']"
+            doc:name="Set personId" doc:id="xapi-var-vsum-personid-001" />
+        <set-variable variableName="assignmentId"
+            value="#[attributes.queryParams.assignmentId default '']"
+            doc:name="Set assignmentId" doc:id="xapi-var-vsum-assignid-001" />
+        <set-variable variableName="legalEntityId"
+            value="#[attributes.queryParams.legalEntityId default '']"
+            doc:name="Set legalEntityId" doc:id="xapi-var-vsum-legalentityid-001" />
+        <set-variable variableName="role"
+            value="#[attributes.queryParams.role default 'EMPLOYEE']"
+            doc:name="Set role" doc:id="xapi-var-vsum-role-001" />
+        <set-variable variableName="managerId"
+            value="#[attributes.queryParams.managerId default '']"
+            doc:name="Set managerId" doc:id="xapi-var-vsum-managerid-001" />
+        <set-variable variableName="month"
+            value="#[attributes.queryParams.month default '']"
+            doc:name="Set month" doc:id="xapi-var-vsum-month-001" />
+        <set-variable variableName="year"
+            value="#[attributes.queryParams.year default '']"
+            doc:name="Set year" doc:id="xapi-var-vsum-year-001" />
+
+        <choice doc:name="Validate Required Params" doc:id="xapi-choice-vsum-validate-001">
+            <when expression="#[(isEmpty((vars.personId default '') as String)) or (isEmpty((vars.assignmentId default '') as String))]">
+                <set-variable variableName="httpStatus" value="400" doc:name="Status 400" doc:id="xapi-var-vsum-httpstatus-400-001" />
+                <set-payload value='#[output application/json ---
+{
+    "error": {
+        "id": "API-001",
+        "code": 4001,
+        "title": "BAD_REQUEST",
+        "message": "Faltan parámetros requeridos.",
+        "description": "personId y assignmentId son obligatorios."
+    }
+}]' doc:name="Missing Params Response" doc:id="xapi-payload-vsum-badrequest-001" />
+            </when>
+            <otherwise>
+
+                <!-- Tiempo inicio scatter-gather (ambas llamadas al BAPI en paralelo) -->
+                <set-variable variableName="startBapiCalls" value="#[(now() as DateTime)]"
+                    doc:name="Set startBapiCalls" doc:id="xapi-var-vsum-start-bapi-001" />
+
+                <scatter-gather doc:name="Parallel: Summary + Types + AdditionalHistory" doc:id="xapi-sg-vsum-001">
+                    <route>
+                        <try doc:name="Try BAPI Summary" doc:id="xapi-try-vsum-001">
+                            <http:request method="GET" doc:name="GET Vacation Summary BAPI" doc:id="xapi-bapi-vsum-001"
+                                config-ref="HTTP_Request_BAPI"
+                                path="/employee/{personId}/vacations/summary">
+                            <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+                                <http:uri-params><![CDATA[#[output application/java
+---
+{
+	"personId" : vars.personId
+}]]]></http:uri-params>
+                                <http:query-params><![CDATA[#[%dw 2.0
+output application/java
+---
+{
+	"assignmentId" : vars.assignmentId,
+	"role"         : vars.role,
+	"managerId"    : vars.managerId
+}
+++ (if ((vars.month default "") != "") { "month" : vars.month } else {})
+++ (if ((vars.year  default "") != "") { "year"  : vars.year  } else {})]]]></http:query-params>
+                            </http:request>
+                            <error-handler>
+                                <!-- Ruta CRÍTICA: cualquier error del summary (bapi) se captura en un sentinel
+                                     para propagarlo (con status + body real) DESPUÉS del scatter-gather,
+                                     evitando MULE:COMPOSITE_ROUTING / response:"". -->
+                                <on-error-continue type="ANY" doc:name="Summary error sentinel" doc:id="xapi-vsum-notfound-001">
+                                    <set-payload value="#[%dw 2.0
+output application/json
+---
+{ sgError: true, status: (error.errorType.identifier default 'INTERNAL_SERVER_ERROR'), body: write((error.errorMessage.payload default {}), 'application/json') }]"
+                                        doc:name="Summary error sentinel" doc:id="xapi-vsum-notfound-sentinel-001" />
+                                </on-error-continue>
+                            </error-handler>
+                        </try>
+                    </route>
+                    <route>
+                        <try doc:name="Try BAPI Types" doc:id="xapi-try-vsum-types-001">
+                            <http:request method="GET" doc:name="GET Vacation Types BAPI" doc:id="xapi-bapi-vsum-types-001"
+                                config-ref="HTTP_Request_BAPI"
+                                path="/vacations/types">
+                                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+                                <http:query-params><![CDATA[#[output application/java
+---
+{
+	"personId"      : vars.personId,
+	"assignmentId"  : vars.assignmentId,
+	"legalEntityId" : vars.legalEntityId
+}]]]></http:query-params>
+                            </http:request>
+                            <error-handler>
+                                <!-- Si absenceTypesLOV devuelve 400 (personId inválido), se captura en sentinel
+                                     para propagar el error real de Oracle después del scatter-gather. -->
+                                <on-error-continue type="ANY" doc:name="Types error sentinel" doc:id="xapi-vsum-types-err-001">
+                                    <logger level="WARN" doc:name="Types Error" doc:id="xapi-vsum-types-errlog-001"
+                                        message='#["WARN | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | types call failed | " ++ (error.description default "")]' />
+                                    <set-payload value="#[%dw 2.0
+output application/json
+---
+{ sgError: true, status: (error.errorType.identifier default 'INTERNAL_SERVER_ERROR'), body: write((error.errorMessage.payload default {}), 'application/json') }]"
+                                        doc:name="Types error sentinel" doc:id="xapi-vsum-types-default-001" />
+                                </on-error-continue>
+                            </error-handler>
+                        </try>
+                    </route>
+                    <!-- Ruta 3: [NUEVO] histórico de días adicionales del año actual desde PostgreSQL
+                         Circuit Breaker: on-error-continue → si falla, num_adicionalesagregadas=0
+                         No bloquea el flujo principal del summary -->
+                    <route>
+                        <try doc:name="Try BAPI Additional Days History" doc:id="xapi-try-vsum-addhist-001">
+                            <http:request method="GET"
+                                doc:name="GET Additional Days History BAPI"
+                                doc:id="xapi-bapi-vsum-addhist-001"
+                                config-ref="HTTP_Request_BAPI"
+                                path="/employee/{personId}/additional-days/history">
+                                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+                                <http:uri-params><![CDATA[#[output application/java
+---
+{
+    "personId" : vars.personId
+}]]]></http:uri-params>
+                                <!-- Sin query param year → usa el año actual por defecto en el SAPI -->
+                            </http:request>
+                            <error-handler>
+                                <on-error-continue type="ANY" doc:name="Default 0 adicionales on error" doc:id="xapi-vsum-addhist-err-001">
+                    <logger level="WARN" doc:name="Additional History Error" doc:id="xapi-vsum-addhist-errlog-001"
+                                        message='#["WARN | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | additional-days/history failed, num_adicionalesagregadas=0 | personId=" ++ vars.personId ++ " | " ++ (error.description default "")]' />
+                                    <set-payload value="#[output application/json --- { num_adicionalesagregadas: 0, anio: 0, num_asignaciones: 0 }]"
+                                        doc:name="Default 0 adicionales" doc:id="xapi-vsum-addhist-default-001" />
+                                </on-error-continue>
+                            </error-handler>
+                        </try>
+                    </route>
+                </scatter-gather>
+
+                <!-- Log tiempo de ambas llamadas al BAPI (en paralelo, el tiempo es el del más lento) -->
+                <logger level="INFO" doc:name="LOG Timing BAPI Calls"
+                    doc:id="xapi-log-vsum-bapi-time-001"
+                    message='#[%dw 2.0
+output application/java
+var ms = ((now() as DateTime) - vars.startBapiCalls) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | scatter-gather BAPI (summary + types en paralelo) | personId=" ++ vars.personId ++ " | tiempo_paralelo=" ++ ms as String ++ "ms"]' />
+
+                <!-- Extraer resultados del scatter-gather
+                     Ruta 0 → summary (periodos + contadores)
+                     Ruta 1 → types (tipos de vacaciones)
+                     Ruta 2 → additional-days history [NUEVO]
+                -->
+                <set-variable variableName="summaryPayload" value="#[payload.'0'.payload]"
+                    doc:name="Extract summaryPayload" doc:id="xapi-sg-vsum-extract-summary-001" />
+                <set-variable variableName="typesPayload" value="#[payload.'1'.payload]"
+                    doc:name="Extract typesPayload" doc:id="xapi-sg-vsum-extract-types-001" />
+                <set-variable variableName="addHistoryPayload" value="#[payload.'2'.payload]"
+                    doc:name="Extract addHistoryPayload [NUEVO]" doc:id="xapi-sg-vsum-extract-addhist-001" />
+
+                <!-- Si una ruta crítica falló (summary o types/LOV), propagar el error REAL de Oracle con su
+                     status y body (colaborador/personId inválido 404/400, role inválido 400, etc.). -->
+                <set-variable variableName="sgFail" value="#[%dw 2.0
+output application/java
+---
+if ((vars.summaryPayload.sgError default false)) vars.summaryPayload
+else if ((vars.typesPayload.sgError default false)) vars.typesPayload
+else null]" doc:name="Detect critical SG error" doc:id="xapi-vsum-sgfail-001"/>
+                <choice doc:name="¿Falló summary/types?" doc:id="xapi-vsum-notfound-check-001">
+                    <when expression="#[vars.sgFail != null]">
+                        <set-variable variableName="httpStatus" value="#[%dw 2.0
+output application/java
+var statusMap = {
+    'BAD_REQUEST': 400, 'UNAUTHORIZED': 401, 'FORBIDDEN': 403, 'NOT_FOUND': 404,
+    'METHOD_NOT_ALLOWED': 405, 'NOT_ACCEPTABLE': 406, 'UNSUPPORTED_MEDIA_TYPE': 415,
+    'CONFLICT': 409, 'INTERNAL_SERVER_ERROR': 500, 'BAD_GATEWAY': 502,
+    'SERVICE_UNAVAILABLE': 503, 'CONNECTIVITY': 503, 'TIMEOUT': 504
+}
+---
+statusMap[vars.sgFail.status default ''] default 502]" doc:name="Map status" doc:id="xapi-vsum-notfound-status-001"/>
+                        <set-payload value="#[%dw 2.0
+import try from dw::Runtime
+output application/json
+---
+(try(() -> read((vars.sgFail.body default '{}'), 'application/json')).result) default { error: { message: 'Error en el resumen de vacaciones.' } }]" doc:name="Summary error body" doc:id="xapi-vsum-notfound-body-001"/>
+                        <raise-error type="APP:DOWNSTREAM_ERROR" description="Error al obtener el resumen de vacaciones."/>
+                    </when>
+                </choice>
+
+                <!-- Tiempo inicio procesamiento DataWeave -->
+                <set-variable variableName="startProcessing" value="#[(now() as DateTime)]"
+                    doc:name="Set startProcessing" doc:id="xapi-var-vsum-start-proc-001" />
+
+                <!--
+                    OPTIMIZACIÓN DataWeave: single-pass reduce sobre types
+                    Antes: 4 filter separados sobre el array types (O(4n))
+                      - filter nameContains "adicional" → sum
+                      - filter nameContains "antig"     → sum
+                      - filter nameContains "pasado"    → sum
+                      - filter nameContains "directivo" → sum
+                    Ahora: 1 sola pasada reduce que clasifica y acumula los 4 tipos (O(n))
+
+                    Los contadores de periodos (diasAgendados, diasPorAutorizar, diasAutorizados)
+                    ya vienen calculados del BAPI — no se recalculan aquí.
+                -->
+                <ee:transform doc:name="Wrap Response" doc:id="xapi-wrap-vac-summary-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+
+var summary = vars.summaryPayload
+var types   = if (vars.typesPayload is Array) vars.typesPayload else []
+
+// OPTIMIZACIÓN: single-pass reduce sobre types
+// Antes: 4 filter separados (O(4n)) → Ahora: 1 reduce (O(n))
+// Clasifica cada tipo de vacación en su categoría y acumula los días disponibles
+var tiposTotales = if (isEmpty(types)) {adicionales: 0, antiguedad: 0, pasado: 0, directivos: 0}
+else types reduce ((item, acc = {adicionales: 0, antiguedad: 0, pasado: 0, directivos: 0}) -> do {
+    var nombre = lower(item.name default "")
+    var dias   = item.diasDisponibles default 0
+    ---
+    {
+        adicionales: acc.adicionales + (if (nombre contains "adicional")  dias else 0),
+        antiguedad:  acc.antiguedad  + (if (nombre contains "antig")      dias else 0),
+        pasado:      acc.pasado      + (if (nombre contains "pasado")     dias else 0),
+        directivos:  acc.directivos  + (if (nombre contains "directivo")  dias else 0)
+    }
+})
+
+var diasAdicionales        = tiposTotales.adicionales
+var diasAntiguedad         = tiposTotales.antiguedad
+var diasAntiguedadAnterior = tiposTotales.pasado
+var diasDirectivos         = tiposTotales.directivos
+
+// num_diasvacaciones = suma de los 4 tipos de vacaciones disponibles
+var totalDias = diasAdicionales + diasAntiguedad + diasAntiguedadAnterior + diasDirectivos
+
+// Contadores de periodos: vienen ya calculados del BAPI (single-pass reduce)
+// No se recalculan aquí — eliminado el doble cómputo
+var diasAgendados   = (summary.num_diasagendados   default "0") as Number
+var diasAutorizados = (summary.num_diasautorizados default "0") as Number
+
+// num_totalvacaciones = num_diasvacaciones + num_diasagendados
+var totalVacaciones = totalDias + diasAgendados
+
+// [NUEVO] Días adicionales que el gerente ha asignado al colaborador en el año actual (desde PostgreSQL)
+var numAdicionalesAgregadas = (vars.addHistoryPayload.num_adicionalesagregadas default 0) as Number
+
+// Regla de negocio para la categoría
+var categoryCode     = summary.employeeCategoryCode default ""
+var isDirectivo      = if (categoryCode == "GCP_DIR") true 
+                       else if (categoryCode == "GCP_TRAB") false 
+                       else false
+
+var enriched = {
+    clv_mensaje               : if (totalDias != 0) 0 else 1,
+    num_diasvacaciones        : totalDias as String,
+    num_adicionales           : diasAdicionales as String,
+    num_diasautorizados       : diasAutorizados as String,
+    des_marca                 : summary.des_marca default "",
+    num_decision              : diasAntiguedad as String,
+    des_config                : summary.des_config default "",
+    num_diasporautorizar      : summary.num_diasporautorizar default "0",
+    des_mensaje               : summary.des_mensaje default "",
+    // Extraer campos de categoría de empleado que provienen de la BAPI
+    employeeCategoryCode      : categoryCode,
+    employeeCategory          : isDirectivo,
+    periodos                  : summary.periodos default [],
+    num_totalvacaciones       : totalVacaciones as String,
+    num_diasagendados         : diasAgendados as String,
+    clv_mediodia              : summary.clv_mediodia default 1,
+    num_diasdirectivos        : diasDirectivos as String,
+    num_decisionanterior      : diasAntiguedadAnterior as String,
+    // [NUEVO] Total de días adicionales asignados por el gerente en el año actual
+    num_adicionalesagregadas  : numAdicionalesAgregadas as String
+}
+---
+wrap(enriched, vars.startDate, vars.traceId)]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+
+                <!-- Log tiempo de procesamiento DataWeave y tiempo total XAPI -->
+                <logger level="INFO" doc:name="LOG Timing XAPI Summary"
+                    doc:id="xapi-log-vsum-proc-time-001"
+                    message='#[%dw 2.0
+output application/java
+var procMs  = ((now() as DateTime) - vars.startProcessing) as Number {unit: "milliseconds"}
+var totalMs = ((now() as DateTime) - (vars.startDate as DateTime)) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | personId=" ++ vars.personId ++ " | procesamiento_dw=" ++ procMs as String ++ "ms | total_xapi=" ++ totalMs as String ++ "ms"]' />
+
+            </otherwise>
+        </choice>
+    </flow>
+</mule>

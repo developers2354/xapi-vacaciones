@@ -1,0 +1,164 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        XAPI - Reportes de vacaciones (Fase 2). Delegan hacia BAPI:
+          GET /api/v1/reports/general?date=&companyId=&directionId=&departmentId=&limit=&offset=
+          GET /api/v1/reports/terminations?employeeNumber=&startDate=&endDate=&limit=&offset=
+
+        Seguridad: cada flujo exige el token (security/caller.xml → 401) y manda a BAPI solo
+        x-caller-email; BAPI decide el permiso (REPORTS_READ / TERMINATIONS_READ → 403).
+
+        Respuesta esperada:
+        {
+          "data": { "response": {
+              "reporte": [ { ... } ], "limit": 50, "offset": 0, "hasMore": true,
+              "clv_mensaje": "0", "des_mensaje": "" } },
+          "meta": { "status": "SUCCESS", ... }
+        }
+    -->
+
+    <flow name="xapi-get-report-general-flow" doc:id="xapi-report-general-001">
+        <set-variable variableName="reportBapiPath" value="/reports/general" doc:name="Set reportBapiPath" doc:id="xapi-report-general-path-001" />
+        <flow-ref name="xapi-call-bapi-report-subflow" doc:name="Call BAPI Report" doc:id="xapi-report-general-call-001" />
+    </flow>
+
+    <flow name="xapi-get-report-terminations-flow" doc:id="xapi-report-term-001">
+        <set-variable variableName="reportBapiPath" value="/reports/terminations" doc:name="Set reportBapiPath" doc:id="xapi-report-term-path-001" />
+        <flow-ref name="xapi-call-bapi-report-subflow" doc:name="Call BAPI Report" doc:id="xapi-report-term-call-001" />
+    </flow>
+
+    <!--
+        Descarga del reporte completo (archivo). Sin wrap: el binario de BAPI se devuelve tal cual
+        con Content-Type y Content-Disposition. Los errores (400/5xx) siguen el formato estándar.
+          GET /api/v1/reports/general/export?date=&companyId=&directionId=&departmentId=&format=csv|xlsx
+          GET /api/v1/reports/terminations/export?employeeNumber=&startDate=&endDate=&format=csv|xlsx
+    -->
+    <flow name="xapi-get-report-general-export-flow" doc:id="xapi-report-general-export-001">
+        <set-variable variableName="reportBapiPath" value="/reports/general/export" doc:name="Set reportBapiPath" doc:id="xapi-report-general-export-path-001" />
+        <flow-ref name="xapi-call-bapi-export-subflow" doc:name="Call BAPI Export" doc:id="xapi-report-general-export-call-001" />
+    </flow>
+
+    <flow name="xapi-get-report-terminations-export-flow" doc:id="xapi-report-term-export-001">
+        <set-variable variableName="reportBapiPath" value="/reports/terminations/export" doc:name="Set reportBapiPath" doc:id="xapi-report-term-export-path-001" />
+        <flow-ref name="xapi-call-bapi-export-subflow" doc:name="Call BAPI Export" doc:id="xapi-report-term-export-call-001" />
+    </flow>
+
+    <sub-flow name="xapi-call-bapi-export-subflow" doc:id="xapi-report-export-subflow-001">
+        <set-variable value="#[now()]" doc:name="Set StartDate" doc:id="xapi-report-export-startdate-001" variableName="startDate" />
+        <set-variable value="#[attributes.headers['x-trace-id'] default correlationId]" doc:name="Set TraceId" doc:id="xapi-report-export-traceid-001" variableName="traceId" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="xapi-report-export-log-start-001"
+            message='#[output application/java --- "Executing | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | path=" ++ (vars.reportBapiPath default "") ++ " | query=" ++ write(attributes.queryParams default {}, "application/json")]' />
+
+        <set-variable variableName="reportQueryParams" doc:name="Set reportQueryParams" doc:id="xapi-report-export-qp-001"
+            value="#[output application/java --- (attributes.queryParams default {}) filterObject ((value, key) -> ['date', 'companyId', 'directionId', 'departmentId', 'employeeNumber', 'startDate', 'endDate', 'format'] contains (key as String))]" />
+
+        <flow-ref name="xapi-request-bapi-report-subflow" doc:name="GET Export BAPI" doc:id="xapi-report-export-request-ref-001" />
+
+        <set-variable variableName="outboundHeaders" doc:name="Set File Headers" doc:id="xapi-report-export-headers-001"
+            value="#[output application/java --- { 'Content-Type': attributes.headers['content-type'] default 'application/octet-stream', 'Content-Disposition': attributes.headers['content-disposition'] default 'attachment', 'Access-Control-Expose-Headers': 'Content-Disposition' }]" />
+        <set-variable variableName="httpStatus" value="#[200]" doc:name="Set httpStatus" doc:id="xapi-report-export-status-001" />
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="xapi-report-export-log-resp-001"
+            message='#[output application/java --- "Export Response -> " ++ (vars.reportBapiPath default "") ++ " | " ++ (vars.outboundHeaders."Content-Disposition" default "")]' />
+    </sub-flow>
+
+    <!-- GET a BAPI. Entrada: vars.reportBapiPath, vars.reportQueryParams, vars.traceId -->
+    <sub-flow name="xapi-request-bapi-report-subflow" doc:id="xapi-report-request-subflow-001">
+        <try doc:name="Try BAPI Call" doc:id="xapi-report-export-try-001">
+            <http:request method="GET" doc:name="GET Report BAPI" doc:id="xapi-report-export-request-001"
+                config-ref="HTTP_Request_BAPI"
+                responseTimeout="280000"
+                path="#[vars.reportBapiPath]">
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+vars.reportQueryParams default {}]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+                <!-- 408/504 no tienen tipo propio en el conector HTTP (llegan como MULE:UNKNOWN → 500): se tratan como timeout (504). -->
+                <on-error-propagate when="#[[408, 504] contains (error.errorMessage.attributes.statusCode default 0)]">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['El reporte tardó demasiado en generarse (HTTP ' ++ (error.errorMessage.attributes.statusCode default 0) as String ++ ').']"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+    </sub-flow>
+
+    <sub-flow name="xapi-call-bapi-report-subflow" doc:id="xapi-report-call-subflow-001">
+        <set-variable value="#[now()]" doc:name="Set StartDate" doc:id="xapi-report-startdate-001" variableName="startDate" />
+        <set-variable value="#[attributes.headers['x-trace-id'] default correlationId]" doc:name="Set TraceId" doc:id="xapi-report-traceid-001" variableName="traceId" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="xapi-report-log-start-001"
+            message='#[output application/java --- "Executing | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | path=" ++ (vars.reportBapiPath default "") ++ " | query=" ++ write(attributes.queryParams default {}, "application/json")]' />
+
+        <set-variable variableName="reportQueryParams" doc:name="Set reportQueryParams" doc:id="xapi-report-qp-001"
+            value="#[output application/java --- (attributes.queryParams default {}) filterObject ((value, key) -> ['date', 'companyId', 'directionId', 'departmentId', 'employeeNumber', 'startDate', 'endDate', 'limit', 'offset'] contains (key as String))]" />
+
+        <try doc:name="Try BAPI Call" doc:id="xapi-report-try-001">
+            <http:request method="GET" doc:name="GET Report BAPI" doc:id="xapi-report-request-001"
+                config-ref="HTTP_Request_BAPI"
+                path="#[vars.reportBapiPath]">
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+vars.reportQueryParams default {}]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Wrap Response" doc:id="xapi-report-wrap-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+import messages from dw::MessageCatalog
+output application/json
+var rows = payload.rows default []
+var isEmpty = sizeOf(rows) == 0
+---
+wrap({
+    "reporte":      rows,
+    "limit":        payload.limit default 0,
+    "offset":       payload.offset default 0,
+    "hasMore":      payload.hasMore default false,
+    "clv_mensaje":  if (isEmpty) "1" else "0",
+    "des_mensaje":  if (isEmpty) messages.MSG8 else ""
+}, vars.startDate, vars.traceId)]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+    </sub-flow>
+</mule>

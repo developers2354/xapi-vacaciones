@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+    <flow name="get-employee-info-flow">
+		<set-variable variableName="flowStart" value="#[now()]" doc:name="Set flowStart" doc:id="xapi-ei-flowstart-001" />
+        <logger level="INFO" message='#["Executing | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " - Get Employee Info by Worker Number"]' />
+		<set-variable variableName="stepStart" value="#[now()]" doc:name="Set stepStart" doc:id="xapi-ei-stepstart-001" />
+		<try doc:name="Try" doc:id="a14cec5c-a523-48a9-8dd6-aa2d79733857" >
+			<http:request method="GET" sendBodyMode="NEVER" doc:name="Request" doc:id="a80bdb08-54f6-4dac-bb87-17fde6080b4b" config-ref="HTTP_Request_BAPI" path="/employee/{workerNumber}" >
+			<http:headers ><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
+    "Content-Type"    : "application/json",
+    ("x-firebase-token": vars.firebaseToken) if (vars.firebaseToken != null),
+    ("x-platform": vars.platform) if (vars.platform != null)
+}]]]></http:headers>
+				<http:uri-params ><![CDATA[#[output application/java
+---
+{
+	"workerNumber" : vars.workerNumber
+}]]]></http:uri-params>
+				<http:query-params><![CDATA[#[output application/java
+---
+{
+	"includePhoto" : vars.includePhoto default "true"
+}]]]></http:query-params>
+			</http:request>
+		        <error-handler>
+            <on-error-propagate type="HTTP:CONNECTIVITY">
+                <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate type="HTTP:TIMEOUT">
+                <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+            </on-error-propagate>
+        </error-handler>
+    </try>
+	<logger level="INFO" doc:name="Timing: BAPI Call" doc:id="xapi-ei-timing-bapi-001"
+		message='#[output application/java --- "TIMING | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | BAPI call done | step=" ++ ((now() - vars.stepStart) as Number {unit: "milliseconds"}) as String ++ "ms | total=" ++ ((now() - vars.flowStart) as Number {unit: "milliseconds"}) as String ++ "ms"]' />
+	<ee:transform doc:name="Wrap Response" doc:id="xapi-wrap-emp-info-001">
+		<ee:message>
+			<ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+---
+wrap(payload, vars.startDate, vars.traceId)]]></ee:set-payload>
+		</ee:message>
+		<ee:variables>
+			<ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+		</ee:variables>
+	</ee:transform>
+    </flow>
+</mule>

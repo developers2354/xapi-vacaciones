@@ -1,0 +1,689 @@
+#%RAML 1.0
+title: XAPI Vacaciones
+version: v1
+baseUri: https://{host}/api/v1
+mediaType: application/json
+
+# ============================================================================
+# SPEC COMPANION (documentación). El runtime de APIKit usa xapi-vacaciones-oas.json.
+# Este RAML documenta los mismos endpoints en formato RAML 1.0 y NO se cablea al router.
+# ============================================================================
+
+types:
+  WrappedResponse:
+    type: object
+    properties:
+      data: object
+      meta: object
+  ErrorResponse:
+    type: object
+    properties:
+      error: object
+  VacationRequest:
+    type: object
+    properties:
+      assignmentId: string
+      legalEntityId: string
+      absenceTypeId: string
+      comments?: string
+      employeeName?: string
+      dates:
+        type: array
+        items:
+          type: object
+          properties:
+            date: date-only
+            duration: number
+            tipo?: string
+            turno?: string
+  VacationUpdateRequest:
+    type: object
+    properties:
+      absenceId: string
+      comments: string
+      dates:
+        type: array
+        items:
+          type: object
+          properties:
+            date: date-only
+            duration: number
+            tipo?: string
+            turno?: string
+  VacationDay:
+    type: object
+    properties:
+      PersonAbsenceEntryDetailId: integer | nil
+      PersonAbsenceEntryId: integer | nil
+      AbsenceDate: date-only | nil
+      AbsenceDatetime: datetime | nil
+      AbsenceEndDatetime: datetime | nil
+      Duration: number | nil
+      StartTime: string | nil
+      EndTime: string | nil
+      type:
+        type: string
+        enum: [Completo, Matutino, Vespertino]
+  VacationDetailItem:
+    type: object
+    properties:
+      des_comentario?: string
+      fec_fin?: string
+      fec_ini?: string
+      num_dias?: string
+      idu_estatus?: integer
+      des_estatus?: string
+      idu_folio?: integer
+      fec_estatus?: string
+      days: VacationDay[]
+  ManagerVacationDetailResponse:
+    type: object
+    properties:
+      clv_mensaje?: integer
+      num_diasporautorizar?: number
+      des_mensaje?: string
+      num_diasvacaciones?: number
+      num_adicionales?: number
+      num_diasautorizados?: number
+      num_decision?: number
+      detalle: VacationDetailItem[]
+      empalmes?: object[]
+      num_adicionalesagregadas?: number
+      des_nota?: string
+  VacationDetailsEnvelope:
+    type: object
+    properties:
+      data:
+        type: object
+        properties:
+          response: VacationDetailItem[] | ManagerVacationDetailResponse
+      meta: object
+
+/catalog/reasons:
+  get:
+    description: Catálogo de motivos de vacaciones.
+    responses:
+      200:
+        body:
+          application/json:
+            type: WrappedResponse
+
+/reports/general:
+  get:
+    description: Reporte general de vacaciones (18 columnas) al corte indicado, paginado.
+    queryParameters:
+      date: date-only
+      companyId: {type: string, required: false}
+      directionId: {type: string, required: false}
+      departmentId: {type: string, required: false}
+      limit: {type: integer, required: false}
+      offset: {type: integer, required: false}
+    responses:
+      200:
+        body:
+          application/json:
+            type: WrappedResponse
+
+/reports/terminations:
+  get:
+    description: Vacaciones pendientes de bajas (7 columnas), por número de colaborador o rango de fechas.
+    queryParameters:
+      employeeNumber: {type: string, required: false}
+      startDate: {type: date-only, required: false}
+      endDate: {type: date-only, required: false}
+      limit: {type: integer, required: false}
+      offset: {type: integer, required: false}
+    responses:
+      200:
+        body:
+          application/json:
+            type: WrappedResponse
+
+/reports/general/export:
+  get:
+    description: Descarga el reporte general completo como archivo (sin paginar, sin wrap).
+    queryParameters:
+      date: date-only
+      companyId: {type: string, required: false}
+      directionId: {type: string, required: false}
+      departmentId: {type: string, required: false}
+      format: {type: string, enum: [csv, xlsx], default: csv, required: false}
+    responses:
+      200:
+        body:
+          text/csv:
+            type: file
+          application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+            type: file
+
+/reports/terminations/export:
+  get:
+    description: Descarga el reporte de bajas completo como archivo (sin paginar, sin wrap).
+    queryParameters:
+      employeeNumber: {type: string, required: false}
+      startDate: {type: date-only, required: false}
+      endDate: {type: date-only, required: false}
+      format: {type: string, enum: [csv, xlsx], default: csv, required: false}
+    responses:
+      200:
+        body:
+          text/csv:
+            type: file
+          application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+            type: file
+
+/catalog/legal-employers:
+  get:
+    description: Catálogo de empresas (Oracle legalEmployersLov, LegislationCode='MX') para el combo Empresa de Reportes.
+    responses:
+      200:
+        body:
+          application/json:
+            type: WrappedResponse
+
+/catalog/directions:
+  get:
+    description: Catálogo de direcciones (Oracle departments) para el combo Dirección de Reportes.
+    queryParameters:
+      companyId:
+        type: string
+        required: false
+    responses:
+      200:
+        body:
+          application/json:
+            type: WrappedResponse
+
+/catalog/departments:
+  get:
+    description: Catálogo de departamentos (Oracle organizations, ClassificationCode=DEPARTMENT) para el combo Departamento de Reportes.
+    queryParameters:
+      companyId:
+        type: string
+        required: false
+      directionId:
+        type: string
+        required: false
+    responses:
+      200:
+        body:
+          application/json:
+            type: WrappedResponse
+
+/employee:
+  /{workerNumber}:
+    uriParameters:
+      workerNumber:
+        type: string
+    get:
+      description: Información del empleado por número de trabajador.
+      queryParameters:
+        includePhoto:
+          type: boolean
+          required: false
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+  /departments:
+    get:
+      description: Departamentos del gerente.
+      queryParameters:
+        personId: string
+        assignmentId: string
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+  /direct-reports:
+    get:
+      description: Reportes directos del gerente.
+      queryParameters:
+        personId: string
+        assignmentId: string
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+  /vacations/summary:
+    get:
+      description: |
+        Resumen orquestado de vacaciones (periodos + totales). personId y assignmentId
+        son obligatorios. Con role=MANAGER|SUBSTITUTE requiere managerId.
+      queryParameters:
+        personId: string
+        assignmentId: string
+        legalEntityId:
+          type: string
+          required: false
+        role:
+          type: string
+          required: false
+          enum: [EMPLOYEE, MANAGER, SUBSTITUTE]
+          default: EMPLOYEE
+        managerId:
+          type: string
+          required: false
+          description: Requerido si role=MANAGER o SUBSTITUTE
+        month:
+          type: string
+          required: false
+        year:
+          type: string
+          required: false
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+  /substitutes:
+    get:
+      description: Listar suplentes (paginado).
+      queryParameters:
+        page:
+          type: integer
+          required: false
+          default: 1
+        size:
+          type: integer
+          required: false
+          default: 10
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+    post:
+      description: |
+        Registrar un suplente. personId (PersonId largo de Oracle, de /workers/search)
+        es OBLIGATORIO; numEmpleado lleva el número corto. personIdGerente no se envía:
+        bapi lo asigna con el usuario del token.
+      body:
+        application/json:
+          type: object
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+    /manager/{personIdGerente}:
+      uriParameters:
+        personIdGerente:
+          type: string
+      get:
+        description: Suplentes asignados a un gerente.
+        queryParameters:
+          page:
+            type: integer
+            required: false
+            default: 1
+          size:
+            type: integer
+            required: false
+            default: 10
+        responses:
+          200:
+            body:
+              application/json:
+                type: WrappedResponse
+    /{id}:
+      uriParameters:
+        id:
+          type: string
+      get:
+        description: Obtener suplente por ID.
+        responses:
+          200:
+            body:
+              application/json:
+                type: WrappedResponse
+      patch:
+        description: Actualizar suplente (fecha de fin y/o estatus).
+        body:
+          application/json:
+            type: object
+        responses:
+          200:
+            body:
+              application/json:
+                type: WrappedResponse
+      delete:
+        description: Eliminar (desactivar) suplente.
+        responses:
+          200:
+            body:
+              application/json:
+                type: WrappedResponse
+
+/vacations:
+  post:
+    description: |
+      Registra una ausencia de forma síncrona y devuelve absenceId. La solicitud
+      siempre se registra para el usuario del token (bapi obtiene el personId del token;
+      RF3: solo el colaborador agenda sus propias vacaciones) y queda pendiente de
+      autorización. Los ocho intentos de Oracle continúan en background.
+    body:
+      application/json:
+        type: VacationRequest
+    responses:
+      201:
+        body:
+          application/json:
+            type: WrappedResponse
+  patch:
+    description: |
+      Actualiza días y comentarios de forma síncrona. Solo el dueño de la ausencia
+      (según Oracle; bapi toma el personId del token) puede modificarla, y únicamente
+      si está pendiente (AWAITING). Autorizadas, rechazadas, canceladas, completadas o
+      desconocidas permanecen bloqueadas.
+    body:
+      application/json:
+        type: VacationUpdateRequest
+        example: |
+          {"absenceId":"300004872935096","comments":"Ajuste de fechas por viaje","dates":[{"date":"2026-08-05","duration":0.5,"tipo":"m","turno":"Matutino"}]}
+    responses:
+      200:
+        body:
+          application/json:
+            type: WrappedResponse
+      400:
+        body:
+          application/json:
+            type: ErrorResponse
+      403:
+        body:
+          application/json:
+            type: ErrorResponse
+      409:
+        body:
+          application/json:
+            type: ErrorResponse
+  /details:
+    get:
+      description: |
+        Detalle de una ausencia.
+          - role=EMPLOYEE (default): solo absenceId + personId → solo el detalle (sin empalmes).
+          - role=MANAGER | SUBSTITUTE: + managerId + assignmentId + legalEntityId → detalle + empalmes + totales.
+        Cada elemento de detalle incluye `days`, con las fechas individuales ordenadas,
+        horarios, duración, IDs de Oracle y tipo Completo/Matutino/Vespertino.
+      queryParameters:
+        absenceId: string
+        personId:
+          type: string
+          required: false
+        managerId:
+          type: string
+          required: false
+          description: Requerido si role=MANAGER o SUBSTITUTE
+        role:
+          type: string
+          required: false
+          enum: [EMPLOYEE, MANAGER, SUBSTITUTE]
+          default: EMPLOYEE
+        assignmentId:
+          type: string
+          required: false
+        legalEntityId:
+          type: string
+          required: false
+        limit:
+          type: integer
+          required: false
+          default: 60
+          minimum: 1
+          description: Cantidad máxima de elementos en el arreglo days
+        offset:
+          type: integer
+          required: false
+          default: 0
+          minimum: 0
+          description: Desplazamiento dentro del arreglo days ordenado
+      responses:
+        200:
+          body:
+            application/json:
+              type: VacationDetailsEnvelope
+  /schedule:
+    get:
+      description: Calendario de vacaciones del empleado.
+      queryParameters:
+        personId: string
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+  /types:
+    get:
+      description: Tipos de vacaciones con días disponibles.
+      queryParameters:
+        personId: string
+        assignmentId:
+          type: string
+          required: false
+        legalEntityId:
+          type: string
+          required: false
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+  /balance/add:
+    post:
+      description: |
+        Agregar días adicionales al balance del empleado (orquesta Oracle HCM + log en PostgreSQL).
+        numGerente no se envía: bapi lo toma del token.
+      body:
+        application/json:
+          type: object
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+  /action:
+    patch:
+      description: |
+        Aprobar o rechazar una solicitud (APPROVE|REJECT). Fire & forget.
+        Body: { absenceId (obligatorio), action (obligatorio, APPROVE|REJECT), comments? }.
+        bapi decide desde el token quién aprueba y el firmante en Oracle; autorizo se
+        registra con el nombre del usuario del token.
+      body:
+        application/json:
+          type: object
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+    /status/{jobId}:
+      uriParameters:
+        jobId:
+          type: string
+      get:
+        description: |
+          Polling del estado de una acción de autorización/rechazo procesada de forma asíncrona.
+        responses:
+          200:
+            body:
+              application/json:
+                type: WrappedResponse
+  /cancel:
+    post:
+      description: |
+        Cancelar vacaciones — SÍNCRONO (sin jobs): espera el batch en Oracle y responde el
+        resultado real (SUCCESS + canceladas) o el error real de Oracle.
+        Acepta objeto único o array (batch). bapi resuelve el dueño (Oracle/token).
+      body:
+        application/json:
+          description: Objeto único { absenceId, des_comentario } o array.
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+  /{absenceId}:
+    uriParameters:
+      absenceId:
+        type: string
+    delete:
+      description: |
+        Eliminar (retirar) una solicitud de vacaciones en Oracle HCM (ORA_WITHDRAWN) vía BAPI.
+        Solo el dueño de la ausencia (usuario del token) puede eliminarla.
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+
+/notifications:
+  get:
+    description: Notificaciones no leídas del usuario del token.
+    responses:
+      200:
+        body:
+          application/json:
+            type: WrappedResponse
+  /read:
+    patch:
+      description: Marca como leídas las notificaciones del usuario del token; todas, o solo la indicada en `id`.
+      queryParameters:
+        id:
+          type: string
+          required: false
+          description: Id de una notificación (solo esa). Sin id se marcan todas.
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+
+/team:
+  /kpis:
+    get:
+      description: |
+        KPIs de Estructura Organizacional del gerente (total del subárbol, activos hoy, en vacaciones,
+        próximas salidas 7 días). Foto horaria; kpis = null si aún no hay foto. Exige token.
+      queryParameters:
+        managerId:
+          type: string
+          required: true
+  /data:
+    get:
+      description: |
+        Lista de colaboradores del equipo de un gerente. Filtro opcional por mes/año.
+      queryParameters:
+        managerId:
+          type: string
+          required: false
+          description: Requerido si no se envía departmentId
+        departmentId:
+          type: string
+          required: false
+          description: Requerido si no se envía managerId
+        assignmentId:
+          type: string
+          required: false
+          description: AssignmentId del managerId; incluye las solicitudes escaladas al N+2 (RF27)
+        month:
+          type: string
+          required: false
+        year:
+          type: string
+          required: false
+        query:
+          type: string
+          required: false
+        limit:
+          type: string
+          required: false
+          default: "20"
+        offset:
+          type: string
+          required: false
+          default: "0"
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+  /employee/photo:
+    get:
+      description: Foto de perfil de un colaborador por PersonId (vista gerente).
+      queryParameters:
+        personId: string
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+
+/workers:
+  /search:
+    get:
+      description: |
+        Busca entre los reportes del gerente por nombre o número de empleado.
+        personId y assignmentId son obligatorios; enviar personNumber o displayName.
+      queryParameters:
+        personId: string
+        assignmentId: string
+        displayName:
+          type: string
+          required: false
+        personNumber:
+          type: string
+          required: false
+        departmentId:
+          type: string
+          required: false
+        limit:
+          type: string
+          required: false
+          default: "20"
+        offset:
+          type: string
+          required: false
+          default: "0"
+      responses:
+        200:
+          body:
+            application/json:
+              type: WrappedResponse
+
+# ─────────────────────────────────────────────
+# PORTAL DE ADMINISTRACIÓN (Fase 2, permisos) — documentación; APIkit usa el OAS.
+# Todos exigen Authorization: Bearer <token del SPA> (aud 365d5e87, scp administrator-vacations).
+# ─────────────────────────────────────────────
+/portal:
+  /permissions:
+    get:
+      description: Colaboradores con rol LIQUIDACIONES. Requiere TERMINATION_GRANTS_WRITE (403).
+    /{numEmpleado}:
+      put:
+        description: Alta o cambio de LIQUIDACIONES ({ puedeVerBajas, nombrePersona?, personId? }). Requiere TERMINATION_GRANTS_WRITE; 400 si es uno mismo; 403 si el destino es ADMIN_PERSONAL.
+      delete:
+        description: Baja de LIQUIDACIONES. Mismas reglas; 404 si no tiene permiso activo.
+
+# LINEAMIENTOS (RF12-14) — documentación; APIkit usa el OAS. Todos exigen token.
+/guidelines:
+  get:
+    description: PDF vigente (inline; ETag con la versión). 404 si aún no se publica.
+  put:
+    description: Publica una nueva versión (application/pdf, máx. 20 MB). Requiere GUIDELINES_WRITE. If-Match = versión vigente; 412 si cambió.
+  /metadata:
+    get:
+      description: '{ documento: { existe, nombreArchivo, tamanoBytes, version, actualizadoPor, actualizadoEn } }'
+
+# INTEGRACIONES (sistema a sistema) — documentación; APIkit usa el OAS.
+/integrations/liquidaciones/{employeeNumber}/pending-days:
+  get:
+    description: RF26. Días pendientes NO gozados del excolaborador para el Sistema de Liquidaciones (sin Directivo; periodos anteriores dentro de 18 meses). 404 si no tiene baja activa.
+
+# RF27 — documentación; APIkit usa el OAS.
+/vacations/escalated:
+  get:
+    description: Solicitudes pendientes de suplentes activos de su propio jefe directo, para el N+2 (usuario del token; query assignmentId del N+2). Exige token.

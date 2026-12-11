@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        XAPI - Portal de administración (Fase 2). Delegan hacia BAPI con la identidad del token:
+          GET    /api/v1/portal/permissions                → { permisos: [ ... ] }            (TERMINATION_GRANTS_WRITE)
+          PUT    /api/v1/portal/permissions/{numEmpleado}  → { permiso: { ... } }             (TERMINATION_GRANTS_WRITE)
+          DELETE /api/v1/portal/permissions/{numEmpleado}  → { permiso: { ... } }             (TERMINATION_GRANTS_WRITE)
+
+        El rol y los permisos del usuario de la sesión vienen en GET /employee/{num} (roles[], permisos[]).
+        Todos exigen token (401). Las reglas de negocio y el 403 los aplica BAPI (portal.xml).
+    -->
+
+    <flow name="xapi-get-portal-permissions-flow" doc:id="xapi-portal-list-001">
+        <set-variable variableName="portalBapiPath" value="/portal/permissions" doc:name="Set path" doc:id="xapi-portal-list-path-001" />
+        <set-variable variableName="portalMethod" value="GET" doc:name="Set method" doc:id="xapi-portal-list-method-001" />
+        <set-variable variableName="portalResponseKey" value="permisos" doc:name="Set key" doc:id="xapi-portal-list-key-001" />
+        <flow-ref name="xapi-call-bapi-portal-subflow" doc:name="Call BAPI" doc:id="xapi-portal-list-call-001" />
+    </flow>
+
+    <flow name="xapi-put-portal-permission-flow" doc:id="xapi-portal-put-001">
+        <set-variable variableName="portalBapiPath" value="#['/portal/permissions/' ++ (attributes.uriParams.numEmpleado as String)]" doc:name="Set path" doc:id="xapi-portal-put-path-001" />
+        <set-variable variableName="portalMethod" value="PUT" doc:name="Set method" doc:id="xapi-portal-put-method-001" />
+        <set-variable variableName="portalResponseKey" value="permiso" doc:name="Set key" doc:id="xapi-portal-put-key-001" />
+        <flow-ref name="xapi-call-bapi-portal-subflow" doc:name="Call BAPI" doc:id="xapi-portal-put-call-001" />
+    </flow>
+
+    <flow name="xapi-delete-portal-permission-flow" doc:id="xapi-portal-del-001">
+        <set-variable variableName="portalBapiPath" value="#['/portal/permissions/' ++ (attributes.uriParams.numEmpleado as String)]" doc:name="Set path" doc:id="xapi-portal-del-path-001" />
+        <set-variable variableName="portalMethod" value="DELETE" doc:name="Set method" doc:id="xapi-portal-del-method-001" />
+        <set-variable variableName="portalResponseKey" value="permiso" doc:name="Set key" doc:id="xapi-portal-del-key-001" />
+        <flow-ref name="xapi-call-bapi-portal-subflow" doc:name="Call BAPI" doc:id="xapi-portal-del-call-001" />
+    </flow>
+
+    <!-- Entrada: vars.portalBapiPath, vars.portalMethod (GET|PUT|DELETE), vars.portalResponseKey, vars.callerEmail; payload = body (PUT) -->
+    <sub-flow name="xapi-call-bapi-portal-subflow" doc:id="xapi-portal-call-subflow-001">
+        <set-variable value="#[now()]" doc:name="Set StartDate" doc:id="xapi-portal-startdate-001" variableName="startDate" />
+        <set-variable value="#[attributes.headers['x-trace-id'] default correlationId]" doc:name="Set TraceId" doc:id="xapi-portal-traceid-001" variableName="traceId" />
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="xapi-portal-log-start-001"
+            message='#[output application/java --- "Executing | " ++ flow.name ++ " | " ++ vars.portalMethod ++ " " ++ vars.portalBapiPath ++ " | caller=" ++ vars.callerEmail]' />
+
+        <try doc:name="Try BAPI Call" doc:id="xapi-portal-try-001">
+            <choice doc:name="Método" doc:id="xapi-portal-method-choice-001">
+                <when expression="#[vars.portalMethod == 'PUT']">
+                    <http:request method="PUT" doc:name="PUT Portal BAPI" doc:id="xapi-portal-put-request-001"
+                        config-ref="HTTP_Request_BAPI" path="#[vars.portalBapiPath]">
+                        <http:body><![CDATA[#[output application/json --- payload]]]></http:body>
+                        <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
+    "Content-Type"    : "application/json"
+}]]]></http:headers>
+                    </http:request>
+                </when>
+                <when expression="#[vars.portalMethod == 'DELETE']">
+                    <http:request method="DELETE" doc:name="DELETE Portal BAPI" doc:id="xapi-portal-del-request-001"
+                        config-ref="HTTP_Request_BAPI" path="#[vars.portalBapiPath]">
+                        <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+                    </http:request>
+                </when>
+                <otherwise>
+                    <http:request method="GET" doc:name="GET Portal BAPI" doc:id="xapi-portal-get-request-001"
+                        config-ref="HTTP_Request_BAPI" path="#[vars.portalBapiPath]">
+                        <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+                    </http:request>
+                </otherwise>
+            </choice>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Wrap Response" doc:id="xapi-portal-wrap-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+---
+wrap({
+    (vars.portalResponseKey): payload,
+    "clv_mensaje": "0",
+    "des_mensaje": ""
+}, vars.startDate, vars.traceId)]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+    </sub-flow>
+
+</mule>

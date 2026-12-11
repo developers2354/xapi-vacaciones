@@ -1,0 +1,298 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        XAPI - POST /api/v1/vacations/balance/add
+        Agrega días adicionales de vacaciones a un colaborador en Oracle HCM.
+
+        Flujo principal (SAGA Pattern):
+          1. El gerente (num_gerente) lo fija bapi con el usuario del token
+          2. Genera correlation_id único para idempotencia
+          3. Llama Oracle HCM via BAPI (vacations/balance/add)
+          4. Si Oracle HCM falla → propaga error (no se registra nada)
+          5. Si Oracle HCM OK → intenta registrar log en BAPI (additional-days/log)
+          6. Si log falla → persiste en el OUTBOX DURABLE (BAPI /employee/additional-days/outbox)
+          7. Responde al cliente con éxito (el log se garantiza eventualmente)
+
+        Idempotencia:
+          - correlation_id = correlationId de MuleSoft (único por request)
+          - El SAPI usa ON CONFLICT (correlation_id) DO NOTHING → reintentos seguros
+
+        Patrón Outbox (durable, reemplaza la cola VM en memoria):
+          - Si el log falla, se inserta en log_dias_adicionales_outbox (status=PENDING)
+          - sapi-outbox-processor-scheduler-flow reintenta con backoff y marca PROCESSED/FAILED
+    -->
+    <flow name="post-vacation-balance-add-flow" doc:id="xapi-vac-balance-add-flow-001">
+
+        <!-- Listener propio eliminado: ahora entra por xapi-vacaciones-main (APIKit) para que apliquen las políticas de API Manager. -->
+
+        <!-- ── PASO 1: Deserializar y guardar payload original ───────────────── -->
+        <!-- IMPORTANTE: Deserializar el stream JSON ANTES de cualquier acceso a payload -->
+        <ee:transform doc:name="Deserialize and Save Payload" doc:id="xapi-vac-add-save-payload-001">
+            <ee:variables>
+                <ee:set-variable variableName="originalPayload"><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <set-variable value="#[now()]" doc:name="Set StartDate" doc:id="xapi-vac-add-startdate-001" variableName="startDate" />
+        <set-variable value="#[attributes.headers['x-trace-id'] default correlationId]" doc:name="Set TraceId" doc:id="xapi-vac-add-traceid-001" variableName="traceId" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="xapi-vac-add-log-001"
+            message='#["Executing | " ++ flow.name ++ " | traceId=" ++ (attributes.headers["x-trace-id"] default correlationId) ++ " | personNumber=" ++ (vars.originalPayload.personNumber default "") ++ " | correlationId=" ++ correlationId]' />
+
+
+
+        <!-- correlation_id = correlationId de MuleSoft (único por request, usado para idempotencia) -->
+        <set-variable variableName="logCorrelationId"
+            value="#[correlationId]"
+            doc:name="Set logCorrelationId" doc:id="xapi-vac-add-set-corrId-001" />
+
+        <!-- ── GUARD (PARTE 22): 1 asignación por día (MX) por persona ──────────
+             Antes de Oracle, consulta si ya hubo asignación HOY para este num_empleado.
+             num_empleado = personId (default personNumber): mismo key con que se registra el log.
+             Fail-OPEN: si el guard no responde, se loguea WARN y se deja pasar. -->
+        <set-variable variableName="numEmpleado"
+            value="#[vars.originalPayload.personId default vars.originalPayload.personNumber default '']"
+            doc:name="Set numEmpleado (guard key)" doc:id="xapi-vac-add-guard-key-001" />
+        <set-variable variableName="guardAllowed" value="#[true]"
+            doc:name="Default guardAllowed=true (fail-open)" doc:id="xapi-vac-add-guard-default-001" />
+        <try doc:name="Try Guard (1/día)" doc:id="xapi-vac-add-guard-try-001">
+            <http:request method="GET" doc:name="GET additional-days/today → BAPI"
+                doc:id="xapi-vac-add-guard-req-001"
+                config-ref="HTTP_Request_BAPI"
+                path="/employee/additional-days/today"
+                target="guardResponse">
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "numEmpleado" : vars.numEmpleado
+}]]]></http:query-params>
+            </http:request>
+            <set-variable variableName="guardAllowed"
+                value="#[vars.guardResponse.data.response.allowed default true]"
+                doc:name="Set guardAllowed" doc:id="xapi-vac-add-guard-set-001" />
+            <error-handler>
+                <on-error-continue type="ANY" doc:name="Guard fail-open" doc:id="xapi-vac-add-guard-failopen-001">
+                    <logger level="WARN" doc:name="Guard WARN (fail-open)" doc:id="xapi-vac-add-guard-warn-001"
+                        message='#[output application/java --- "WARN | " ++ flow.name ++ " | guard 1/día no disponible → fail-open (se permite) | numEmpleado=" ++ (vars.numEmpleado default "") ++ " | " ++ (error.description default "")]' />
+                    <set-variable variableName="guardAllowed" value="#[true]" doc:name="guardAllowed=true" doc:id="xapi-vac-add-guard-failopen-set-001" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+        <choice doc:name="¿Ya asignó hoy?" doc:id="xapi-vac-add-guard-choice-001">
+            <when expression="#[vars.guardAllowed == false]">
+                <raise-error type="APP:DAILY_LIMIT_EXCEEDED"
+                    description="Ya se asignaron días adicionales hoy para este colaborador. Intenta de nuevo mañana."
+                    doc:name="Raise límite diario" doc:id="xapi-vac-add-guard-raise-001" />
+            </when>
+        </choice>
+
+        <!-- ── PASO 2: Llamar Oracle HCM via BAPI ────────────────────────────── -->
+        <try doc:name="Try Oracle HCM" doc:id="xapi-vac-add-try-oracle-001">
+            <http:request method="POST"
+                doc:name="POST vacations/balance/add → BAPI"
+                doc:id="xapi-vac-add-req-oracle-001"
+                config-ref="HTTP_Request_BAPI"
+                path="/vacations/balance/add"
+                target="oracleResponse">
+                <http:body><![CDATA[#[output application/json
+---
+vars.originalPayload]]]></http:body>
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
+    "Content-Type"    : "application/json"
+}]]]></http:headers>
+            </http:request>
+
+            <error-handler>
+                <!-- Si Oracle HCM falla, NO registramos log y propagamos el error al cliente -->
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Oracle HCM unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Oracle HCM timed out: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:BAD_REQUEST, HTTP:UNAUTHORIZED, HTTP:FORBIDDEN">
+                    <raise-error type="APP:DOWNSTREAM_ERROR"
+                        description="#['Oracle HCM rejected request: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- ── PASO 3: Oracle HCM OK → preparar payload del log ─────────────── -->
+        <ee:transform doc:name="Build Log Payload" doc:id="xapi-vac-add-build-log-001">
+            <ee:variables>
+                <ee:set-variable variableName="logPayload"><![CDATA[%dw 2.0
+output application/java
+---
+{
+    // Datos del colaborador (del request original)
+    // personId = ID largo de Oracle HCM (ej: "300000000000101") — mismo que usan summary y details
+    // Fallback a personNumber por compatibilidad con requests anteriores
+    "num_empleado"   : vars.originalPayload.personId default vars.originalPayload.personNumber default "",
+    // Días adicionales asignados
+    "num_adicionales": (vars.originalPayload.value default 0) as Number,
+    // Motivo (opcional)
+    // idu_motivo: id del catálogo (0=Días pendientes, 1=Temporada, 2=Horas Extras, 3=Días Festivos, 4=Otro)
+    "idu_motivo"     : vars.originalPayload.idu_motivo default null,
+    // des_motivo: nombre del motivo del catálogo (el cliente lo manda porque ya lo tiene del picker)
+    "des_motivo"     : vars.originalPayload.des_motivo default "",
+    // des_otromotivo: comentario custom del gerente (solo cuando idu_motivo = 4 "Otro")
+    "des_otromotivo" : vars.originalPayload.des_otromotivo default "",
+    // Metadatos del plan
+    "plan_name"      : vars.originalPayload.planName default "",
+    "assignment_id"  : vars.originalPayload.assignmentNumber default "",
+    // Idempotency key: garantiza que reintentos no dupliquen el registro
+    "correlation_id" : vars.logCorrelationId
+}]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <!-- ── PASO 4: Intentar registrar log en BAPI (SAGA) ─────────────────── -->
+        <try doc:name="Try Log Registration (SAGA)" doc:id="xapi-vac-add-try-log-001">
+            <http:request method="POST"
+                doc:name="POST additional-days/log → BAPI"
+                doc:id="xapi-vac-add-req-log-001"
+                config-ref="HTTP_Request_BAPI"
+                path="/employee/additional-days/log">
+                <http:body><![CDATA[#[output application/json
+---
+vars.logPayload]]]></http:body>
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
+    "Content-Type"    : "application/json"
+}]]]></http:headers>
+            </http:request>
+
+            <logger level="INFO" doc:name="Logger Log OK" doc:id="xapi-vac-add-log-ok-001"
+                message='#["Log registered OK | " ++ flow.name ++ " | traceId=" ++ (attributes.headers["x-trace-id"] default correlationId) ++ " | correlation_id=" ++ vars.logCorrelationId ++ " | num_empleado=" ++ (vars.logPayload.num_empleado default "")]' />
+
+            <error-handler>
+                <!--
+                    SAGA Compensación: si el log falla (SAPI/BAPI no disponible),
+                    NO revertimos Oracle HCM (los días ya se asignaron).
+                    En su lugar, encolamos en VM Queue para reintento asíncrono.
+                    El cliente recibe éxito porque Oracle HCM ya procesó la solicitud.
+                -->
+                <on-error-continue type="ANY" doc:name="SAGA: persist to durable outbox on log failure" doc:id="xapi-vac-add-saga-001">
+                    <logger level="WARN" doc:name="Logger Log WARN" doc:id="xapi-vac-add-log-warn-001"
+                        message='#["WARN | Log registration failed, persisting to outbox | " ++ flow.name ++ " | traceId=" ++ (attributes.headers["x-trace-id"] default correlationId) ++ " | correlation_id=" ++ vars.logCorrelationId ++ " | error=" ++ (error.description default "")]' />
+
+                    <!-- Persistir en el OUTBOX DURABLE (vía BAPI → SAPI → PostgreSQL).
+                         El scheduler sapi-outbox-processor-scheduler-flow reintenta
+                         contra log_dias_adicionales con backoff. Reemplaza la cola VM volátil. -->
+                    <try doc:name="Try Outbox durable" doc:id="xapi-vac-add-outbox-try-001">
+                        <http:request method="POST"
+                            doc:name="POST additional-days/outbox → BAPI"
+                            doc:id="xapi-vac-add-req-outbox-001"
+                            config-ref="HTTP_Request_BAPI"
+                            path="/employee/additional-days/outbox">
+                            <http:body><![CDATA[#[output application/json
+---
+vars.logPayload]]]></http:body>
+                            <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
+    "Content-Type"    : "application/json"
+}]]]></http:headers>
+                        </http:request>
+                        <error-handler>
+                            <on-error-continue type="ANY" doc:name="Outbox write failed" doc:id="xapi-vac-add-outbox-fail-001">
+                                <logger level="ERROR" doc:name="Logger Outbox FAILED" doc:id="xapi-vac-add-outbox-err-001"
+                                    message='#["ERROR | Oracle OK pero log Y outbox fallaron — requiere intervención manual | correlation_id=" ++ vars.logCorrelationId ++ " | error=" ++ (error.description default "")]' />
+                            </on-error-continue>
+                        </error-handler>
+                    </try>
+                </on-error-continue>
+            </error-handler>
+        </try>
+
+        <!-- ── PASO 5: Responder al cliente con éxito ─────────────────────────── -->
+        <ee:transform doc:name="Build Success Response" doc:id="xapi-vac-add-transform-resp-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+---
+wrap({
+    "success"        : true,
+    "message"        : "Días adicionales asignados correctamente.",
+    "personNumber"   : vars.originalPayload.personNumber default "",
+    "value"          : (vars.originalPayload.value default 0) as Number,
+    "planName"       : vars.originalPayload.planName default "",
+    "correlation_id" : vars.logCorrelationId
+}, vars.startDate, vars.traceId)]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="xapi-vac-add-log-fin-001"
+            message='#[output application/java --- "Completed | " ++ flow.name ++ " | traceId=" ++ (attributes.headers["x-trace-id"] default correlationId) ++ " | personNumber=" ++ (vars.originalPayload.personNumber default "") ++ " | correlation_id=" ++ vars.logCorrelationId]' />
+
+        <error-handler>
+            <!-- DAILY_LIMIT_EXCEEDED se maneja centralizado en el error-handler global de xapi-vacaciones-main (400). -->
+            <on-error-propagate type="APP:CONNECTIVITY_ERROR, APP:TIMEOUT_ERROR" doc:name="On Error Oracle Unavailable">
+                <ee:transform doc:name="Transform 503">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-008",
+        "code": 4008,
+        "title": "SERVICE_UNAVAILABLE",
+        "message": "No fue posible conectar con Oracle HCM.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[503]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:DOWNSTREAM_ERROR" doc:name="On Error Downstream">
+                <ee:transform doc:name="Transform 502">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-010",
+        "code": 5001,
+        "title": "DOWNSTREAM_ERROR",
+        "message": "Oracle HCM rechazó la solicitud.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[502]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+</mule>

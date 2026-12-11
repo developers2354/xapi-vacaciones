@@ -1,0 +1,15 @@
+  
+api:
+  id: "20975538"
+
+  
+bapi:
+  host: "qa-bapi-vacaciones-v2-ik7c8u.internal-ntmv5b.usa-e1.cloudhub.io"
+  port: "443"
+  path: "/api/v1"
+
+sapi:
+  oracle:
+    host: "qa-sapi-oracle-v2-ik7c8u.internal-ntmv5b.usa-e1.cloudhub.io"
+    port: "443"
+    path: "/api/v1"

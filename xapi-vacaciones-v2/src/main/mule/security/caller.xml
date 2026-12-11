@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+    <!--
+        XAPI - Identidad del usuario del portal (Fase 2).
+
+        xapi-authenticate-subflow
+          Entrada : header Authorization: Bearer <token de Entra ID del SPA>
+          Salida  : vars.callerEmail (upn en minúsculas)
+          Error   : APP:UNAUTHORIZED (401) si falta el token o sus claims no son válidos.
+
+        La FIRMA del token la valida la política JWT Validation de API Manager. Aquí se
+        decodifica el payload y se revisan los claims (security.jwt.*: tenant en common.yaml;
+        audiences y scopes por ambiente en <env>-properties.yaml, portal web + Colaborapp):
+          aud ∈ audiences · scp contiene scope · tid = tenant · exp/nbf vigentes (± clockSkewSeconds)
+        Esto rechaza tokens de Graph (aud 00000003-…), de otro tenant o vencidos aunque la
+        política no estuviera aplicada. El token nunca se escribe en logs.
+
+        El correo resultante es lo ÚNICO que viaja a bapi como identidad (x-caller-email);
+        cualquier header de identidad que mande el navegador se ignora porque xapi arma
+        explícitamente los headers hacia bapi.
+    -->
+    <sub-flow name="xapi-authenticate-subflow" doc:id="xapi-authenticate-001">
+        <ee:transform doc:name="Validate Token Claims" doc:id="xapi-authenticate-transform-001">
+            <ee:variables>
+                <ee:set-variable variableName="callerAuth"><![CDATA[%dw 2.0
+import fromBase64 from dw::core::Binaries
+import try from dw::Runtime
+output application/java
+var auth   = (attributes.headers.authorization default "") as String
+var token  = if (lower(auth) startsWith "bearer ") trim(auth[7 to -1]) else ""
+var parts  = if (isEmpty(token)) [] else (token splitBy ".")
+var seg    = (parts[1] default "") as String
+var b64    = (seg replace "-" with "+") replace "_" with "/"
+var padded = b64 ++ (["", "", "==", "="][sizeOf(b64) mod 4])
+var parsed = try(() -> read(fromBase64(padded), "application/json"))
+var c      = if (sizeOf(parts) == 3 and parsed.success and (parsed.result is Object)) parsed.result else null
+var nowSec = now() as Number
+var skew   = p('security.jwt.clockSkewSeconds') as Number
+var audsOk = (p('security.jwt.audiences') splitBy ",") map trim($)
+var tokAud = if (c.aud is Array) (c.aud map ($ as String)) else [ (c.aud default "") as String ]
+var scpOk  = (p('security.jwt.scopes') splitBy ",") map trim($)
+var scopes = ((c.scp default "") as String) splitBy " "
+var email  = lower(trim((c.upn default c.preferred_username default c.unique_name default "") as String))
+---
+if (isEmpty(token))                                        { ok: false, reason: "Falta el token de autenticación." }
+else if (c == null)                                        { ok: false, reason: "El token no tiene un formato válido." }
+else if (isEmpty(tokAud filter (audsOk contains $)))       { ok: false, reason: "El token no fue emitido para esta API (aud)." }
+else if (isEmpty(scopes filter (scpOk contains $)))        { ok: false, reason: "El token no tiene el permiso requerido (scp)." }
+else if (((c.tid default "") as String) != p('security.jwt.tenant')) { ok: false, reason: "El token pertenece a otro tenant." }
+else if (((c.exp default 0) as Number) + skew < nowSec)    { ok: false, reason: "El token está vencido." }
+else if (((c.nbf default 0) as Number) - skew > nowSec)    { ok: false, reason: "El token aún no es válido." }
+else if (!(email matches /^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/)) { ok: false, reason: "El token no identifica a un usuario." }
+else { ok: true, email: email }]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <choice doc:name="¿Token válido?" doc:id="xapi-authenticate-choice-001">
+            <when expression="#[!(vars.callerAuth.ok default false)]">
+                <logger level="WARN" doc:name="Logger Rechazo" doc:id="xapi-authenticate-log-deny-001"
+                    message='#[output application/java --- "AUTH | RECHAZADO | " ++ (attributes.method default "") ++ " " ++ (attributes.requestPath default "") ++ " | " ++ (vars.callerAuth.reason default "")]' />
+                <raise-error type="APP:UNAUTHORIZED" description="#[vars.callerAuth.reason default 'Token inválido.']" doc:name="Raise Unauthorized" doc:id="xapi-authenticate-401-001" />
+            </when>
+        </choice>
+        <set-variable variableName="callerEmail" value="#[vars.callerAuth.email]" doc:name="Set callerEmail" doc:id="xapi-authenticate-email-001" />
+        <remove-variable variableName="callerAuth" doc:name="Remove callerAuth" doc:id="xapi-authenticate-rm-001" />
+
+        <!-- SOLO LOCAL: simular a otro usuario (p. ej. un gerente) para probar sus flujos.
+             Doble candado: security.simulation.enabled = "true" (solo local-properties.yaml) y mule.env = local.
+             Se aplica DESPUÉS de validar el token real; bapi aplica sus reglas como el usuario simulado.
+             Escrituras: si security.simulation.allowWrites = "true" se permiten POST/PATCH/DELETE
+             (solo local-properties.yaml lo enciende). En otro ambiente el header se ignora. -->
+        <choice doc:name="¿Simulación local?" doc:id="xapi-simulate-choice-001">
+            <when expression="#[p('security.simulation.enabled') == 'true' and p('mule.env') == 'local' and !isEmpty(attributes.headers.'x-simulate-email' default '')]">
+                <set-variable variableName="simulatedEmail" value="#[lower(trim(attributes.headers.'x-simulate-email' as String))]" doc:name="Correo simulado" doc:id="xapi-simulate-email-001" />
+                <choice doc:name="¿Simulación válida?" doc:id="xapi-simulate-valid-001">
+                    <when expression="#[!(vars.simulatedEmail matches /^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/)]">
+                        <raise-error type="APP:UNAUTHORIZED" description="El correo a simular no es válido." doc:name="Raise Simulación inválida" doc:id="xapi-simulate-401-001" />
+                    </when>
+                    <when expression="#[attributes.method != 'GET' and p('security.simulation.allowWrites') != 'true']">
+                        <raise-error type="APP:FORBIDDEN" description="Modo simulación: solo lectura." doc:name="Raise Solo lectura" doc:id="xapi-simulate-403-001" />
+                    </when>
+                </choice>
+                <logger level="WARN" doc:name="Logger Simulación" doc:id="xapi-simulate-log-001"
+                    message='#[output application/java --- "SIMULACION | " ++ (attributes.method default "") ++ " " ++ (attributes.requestPath default "") ++ " | real=" ++ vars.callerEmail ++ " | simulado=" ++ vars.simulatedEmail]' />
+                <set-variable variableName="callerEmail" value="#[vars.simulatedEmail]" doc:name="callerEmail = simulado" doc:id="xapi-simulate-set-001" />
+                <remove-variable variableName="simulatedEmail" doc:name="Remove simulatedEmail" doc:id="xapi-simulate-rm-001" />
+            </when>
+        </choice>
+        <logger level="INFO" doc:name="Logger Caller" doc:id="xapi-authenticate-log-ok-001"
+            message='#[output application/java --- "AUTH | OK | " ++ (attributes.method default "") ++ " " ++ (attributes.requestPath default "") ++ " | caller=" ++ vars.callerEmail]' />
+    </sub-flow>
+
+</mule>

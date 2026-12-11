@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        XAPI - Integraciones sistema a sistema
+          GET /api/v1/integrations/liquidaciones/{employeeNumber}/pending-days   (RF26)
+
+        Consumidor: Sistema de Liquidaciones (aplicación, no un usuario del portal). xapi-vacaciones-main
+        lo autentica con xapi-integration-client-subflow (client_id/client_secret de Anypoint; en
+        API Manager, Client ID Enforcement solo sobre /integrations/*). Cada consulta queda auditada
+        (INTEGRACION | ...) porque devuelve datos personales.
+    -->
+    <flow name="xapi-get-liquidacion-pending-days-flow" doc:id="xapi-liq-flow-001">
+        <set-variable variableName="liqEmployeeNumber" value="#[trim((attributes.uriParams.employeeNumber default '') as String)]" doc:name="Set employeeNumber" doc:id="xapi-liq-num-001" />
+        <logger level="INFO" doc:name="Logger Auditoría" doc:id="xapi-liq-log-001"
+            message='#[output application/java --- "INTEGRACION | liquidaciones | clientId=" ++ (vars.integrationClientId default "") ++ " | empleado=" ++ vars.liqEmployeeNumber]' />
+        <try doc:name="Try BAPI" doc:id="xapi-liq-try-001">
+            <http:request method="GET" doc:name="GET BAPI pending-days" doc:id="xapi-liq-request-001"
+                config-ref="HTTP_Request_BAPI" path="#['/integrations/liquidaciones/' ++ vars.liqEmployeeNumber ++ '/pending-days']">
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, null)]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <ee:transform doc:name="Wrap Response" doc:id="xapi-liq-wrap-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+---
+wrap(payload, vars.startDate, vars.traceId)]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+    </flow>
+
+</mule>

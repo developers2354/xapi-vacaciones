@@ -1,0 +1,17 @@
+
+api:
+  id: ""
+  
+
+
+bapi:
+  host: "internal-mule-nonprod-dlb.coppel.space"
+  port: "443"
+  path: "/qa-bapi-vacaciones/api/v1"
+
+sapi:
+  oracle:
+    host: "internal-mule-nonprod-dlb.coppel.space"
+    port: "443"
+    path: "/dev-sapi-oracle/api/v1"
+  

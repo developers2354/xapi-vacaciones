@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+    <flow name="get-vacation-schedule-flow">
+        <logger level="INFO" message='#["Executing | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " - Get Vacation Schedule By PersonId"]' />
+		<try doc:name="Try" doc:id="fae99134-25b5-4317-b03b-baa7ce60555e" >
+			<http:request method="GET" doc:name="Request" doc:id="0d10b26e-d3ac-4b92-b821-8d3472862566" config-ref="HTTP_Request_BAPI" path="/vacations/schedule" >
+			<http:headers ><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
+    "Content-Type"    : "application/json"
+}]]]></http:headers>
+				<http:query-params ><![CDATA[#[output application/java
+---
+{
+	"absenceTypeId" : vars.absenceTypeId,
+	"personId" : vars.personId,
+	"limit"  : vars.limit  default "100",
+	"offset" : vars.offset default "0"
+}]]]></http:query-params>
+			</http:request>
+		        <error-handler>
+            <on-error-propagate type="HTTP:CONNECTIVITY">
+                <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate type="HTTP:TIMEOUT">
+                <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+            </on-error-propagate>
+        </error-handler>
+    </try>
+	<ee:transform doc:name="Wrap Response" doc:id="xapi-wrap-vac-sched-001">
+		<ee:message>
+			<ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+---
+wrap(payload, vars.startDate, vars.traceId)]]></ee:set-payload>
+		</ee:message>
+		<ee:variables>
+			<ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+		</ee:variables>
+	</ee:transform>
+    </flow>
+</mule>

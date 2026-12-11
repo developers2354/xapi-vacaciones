@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        XAPI - GET /api/v1/catalog/reasons
+        Retorna el catálogo de motivos de vacaciones activos.
+        Delega al BAPI /catalog/reasons → SAPI-Vacaciones → PostgreSQL.
+
+        Respuesta ejemplo:
+        [
+          { "id": 0, "nombre": "Días pendientes año anterior" },
+          { "id": 1, "nombre": "Temporada" },
+          { "id": 2, "nombre": "Horas Extras" },
+          { "id": 3, "nombre": "Días Festivos" },
+          { "id": 4, "nombre": "Otro" }
+        ]
+    -->
+    <flow name="get-motivos-vacaciones-flow" doc:id="xapi-vac-motivos-flow-001">
+
+        <set-variable variableName="startDate" value="#[now()]"
+            doc:name="Set startDate" doc:id="xapi-var-motivos-startdate-001" />
+        <set-variable variableName="traceId"
+            value="#[attributes.headers['x-trace-id'] default correlationId]"
+            doc:name="Set traceId" doc:id="xapi-var-motivos-traceid-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="xapi-vac-motivos-log-001"
+            message='#["Executing | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " - Get Motivos Vacaciones"]' />
+
+        <set-variable variableName="startBapiCall" value="#[(now() as DateTime)]"
+            doc:name="Set startBapiCall" doc:id="xapi-var-motivos-start-bapi-001" />
+
+        <try doc:name="Try BAPI" doc:id="xapi-motivos-try-001">
+            <http:request method="GET"
+                doc:name="GET /catalog/reasons"
+                doc:id="xapi-motivos-req-001"
+                config-ref="HTTP_Request_BAPI"
+                path="/catalog/reasons">
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
+    "Content-Type" : "application/json",
+    "Accept"       : "application/json"
+}]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <logger level="INFO" doc:name="LOG Tiempo BAPI motivos"
+            doc:id="xapi-log-motivos-bapi-time-001"
+            message='#[%dw 2.0
+output application/java
+var ms = ((now() as DateTime) - vars.startBapiCall) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | BAPI /catalog/reasons | records=" ++ (sizeOf(payload default []) as String) ++ " | tiempo=" ++ ms as String ++ "ms"]' />
+
+        <set-variable variableName="startProcessing" value="#[(now() as DateTime)]"
+            doc:name="Set startProcessing" doc:id="xapi-var-motivos-start-proc-001" />
+
+        <ee:transform doc:name="Wrap Response" doc:id="xapi-motivos-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+
+var items = payload default []
+---
+wrap(items, vars.startDate, vars.traceId)]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="LOG Timing XAPI Motivos"
+            doc:id="xapi-log-motivos-timing-001"
+            message='#[%dw 2.0
+output application/java
+var procMs  = ((now() as DateTime) - vars.startProcessing) as Number {unit: "milliseconds"}
+var totalMs = ((now() as DateTime) - (vars.startDate as DateTime)) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | procesamiento_dw=" ++ procMs as String ++ "ms | total_xapi_motivos=" ++ totalMs as String ++ "ms"]' />
+
+    </flow>
+</mule>

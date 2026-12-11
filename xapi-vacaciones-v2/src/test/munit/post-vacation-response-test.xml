@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+      xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+        http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <munit:config name="post-vacation-response-test-config"/>
+
+    <munit:test name="post-vacation-without-created-by-omits-approval-fields-test"
+                description="Sin createdBy se trata como EMPLOYEE y no expone campos de aprobación.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:then-return>
+                    <munit-tools:payload value='#[output application/json --- {
+                        data: {
+                            status: "SUCCESS",
+                            absenceId: "300004891774498",
+                            approvalStatus: "NOT_REQUESTED",
+                            approvalJobId: null
+                        }
+                    }]' mediaType="application/json"/>
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Employee Request Without createdBy">
+                <munit:payload value='#[{}]'/>
+                <munit:variables>
+                    <munit:variable key="startDate" value="#[(now() as DateTime)]"/>
+                    <munit:variable key="traceId" value="#[&quot;employee-default-test&quot;]"/>
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="post-vacation-save-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload.data.response[0].absenceId]"
+                                     is="#[MunitTools::equalTo('300004891774498')]"/>
+            <munit-tools:assert-that expression="#[payload.data.response[0].approvalStatus?]"
+                                     is="#[MunitTools::equalTo(false)]"/>
+            <munit-tools:assert-that expression="#[payload.data.response[0].approvalJobId?]"
+                                     is="#[MunitTools::equalTo(false)]"/>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="post-vacation-created-by-employee-omits-approval-fields-test"
+                description="createdBy EMPLOYEE omite approvalStatus y approvalJobId.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:then-return>
+                    <munit-tools:payload value='#[output application/json --- {
+                        data: {
+                            status: "SUCCESS",
+                            absenceId: "300004891774498",
+                            approvalStatus: "NOT_REQUESTED",
+                            approvalJobId: null
+                        }
+                    }]' mediaType="application/json"/>
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Explicit Employee Request">
+                <munit:payload value='#[{ createdBy: "EMPLOYEE" }]'/>
+                <munit:variables>
+                    <munit:variable key="startDate" value="#[(now() as DateTime)]"/>
+                    <munit:variable key="traceId" value="#[&quot;employee-explicit-test&quot;]"/>
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="post-vacation-save-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload.data.response[0].approvalStatus?]"
+                                     is="#[MunitTools::equalTo(false)]"/>
+            <munit-tools:assert-that expression="#[payload.data.response[0].approvalJobId?]"
+                                     is="#[MunitTools::equalTo(false)]"/>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="post-vacation-created-by-manager-includes-accepted-approval-test"
+                description="MANAGER expone ACCEPTED y el identificador del job.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:then-return>
+                    <munit-tools:payload value='#[output application/json --- {
+                        data: {
+                            status: "SUCCESS",
+                            absenceId: "300004891774499",
+                            approvalStatus: "ACCEPTED",
+                            approvalJobId: "vac_action_300004891774499_1"
+                        }
+                    }]' mediaType="application/json"/>
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Manager Request">
+                <munit:payload value='#[{ createdBy: "MANAGER" }]'/>
+                <munit:variables>
+                    <munit:variable key="startDate" value="#[(now() as DateTime)]"/>
+                    <munit:variable key="traceId" value="#[&quot;manager-accepted-test&quot;]"/>
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="post-vacation-save-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload.data.response[0].approvalStatus]"
+                                     is="#[MunitTools::equalTo('ACCEPTED')]"/>
+            <munit-tools:assert-that expression="#[payload.data.response[0].approvalJobId]"
+                                     is="#[MunitTools::equalTo('vac_action_300004891774499_1')]"/>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="post-vacation-created-by-manager-includes-failed-to-start-test"
+                description="MANAGER conserva approvalJobId aunque sea null cuando el job no inicia.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:then-return>
+                    <munit-tools:payload value='#[output application/json --- {
+                        data: {
+                            status: "PARTIAL_SUCCESS",
+                            absenceId: "300004891774500",
+                            approvalStatus: "FAILED_TO_START",
+                            approvalJobId: null
+                        }
+                    }]' mediaType="application/json"/>
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Manager Failed Request">
+                <munit:payload value='#[{ createdBy: "MANAGER" }]'/>
+                <munit:variables>
+                    <munit:variable key="startDate" value="#[(now() as DateTime)]"/>
+                    <munit:variable key="traceId" value="#[&quot;manager-failed-test&quot;]"/>
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="post-vacation-save-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload.data.response[0].approvalStatus]"
+                                     is="#[MunitTools::equalTo('FAILED_TO_START')]"/>
+            <munit-tools:assert-that expression="#[payload.data.response[0].approvalJobId?]"
+                                     is="#[MunitTools::equalTo(true)]"/>
+            <munit-tools:assert-that expression="#[payload.data.response[0].approvalJobId == null]"
+                                     is="#[MunitTools::equalTo(true)]"/>
+        </munit:validation>
+    </munit:test>
+
+</mule>

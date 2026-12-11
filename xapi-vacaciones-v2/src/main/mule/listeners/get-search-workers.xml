@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        XAPI - GET /api/v1/workers/search
+        Capa de experiencia: recibe la petición y delega hacia SAPI Oracle.
+
+        Query params:
+          - personId      (requerido)
+          - assignmentId  (requerido)
+          - personNumber  (opcional, requerido si no viene displayName)
+          - displayName   (opcional, requerido si no viene personNumber)
+          - departmentId  (opcional)
+          - limit         (opcional, default 25)
+          - offset        (opcional, default 0)
+    -->
+    <flow name="xapi-get-search-workers-flow" doc:id="xapi-get-search-workers-001">
+
+        <!-- Listener propio eliminado: ahora entra por xapi-vacaciones-main (APIKit) para que apliquen las políticas de API Manager. -->
+
+        <set-variable value="#[now()]" doc:name="Set StartDate" doc:id="xapi-sw-startdate-001" variableName="startDate" />
+        <set-variable value="#[attributes.headers['x-trace-id'] default correlationId]" doc:name="Set TraceId" doc:id="xapi-sw-traceid-001" variableName="traceId" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="xapi-log-start-sw-001"
+            message='#[%dw 2.0
+output application/json
+---
+{
+    "level": "INFO",
+    "schemaVersion": "1.0.0",
+    "logType": "SYSTEM",
+    "sourceIP": (attributes.remoteAddress default "N/A") replace "/" with "" replace /[0-9]/ with "x",
+    "status": "STARTED",
+    "message": (attributes.method default "") ++ " " ++ (attributes.requestPath default ""),
+    "logOrigin": "INTERNAL",
+    "timestamp": (now() >> "UTC") as String {format: "dd/MM/yyyy:HH:mm:ss xxx"},
+    "tracingId": vars.traceId default correlationId default "",
+    "hostname": server.host default "Unknown-Host",
+    "eventType": "SYSTEM_TASK_STARTED",
+    "application": { "name": p("app.name") default "", "version": "1.0.0", "env": p("mule.env") default "", "kind": "rest-service" },
+    "measurement": { "method": flow.name, "elapsedTime": 0 },
+    "destinationIP": (attributes.localAddress default "N/A") replace "/" with "" replace /[0-9]/ with "x",
+    "additionalInfo": { "clientID": vars.traceId default correlationId default "" }
+}]' />
+
+        <!-- Alineado a la arquitectura: xapi → BAPI → sapi-oracle (antes iba directo a sapi-oracle) -->
+        <try doc:name="Try BAPI Call" doc:id="xapi-try-sw-001">
+            <http:request
+                method="GET"
+                doc:name="GET workers/search BAPI"
+                doc:id="xapi-sapi-oracle-sw-001"
+                config-ref="HTTP_Request_BAPI"
+                path="/workers/search">
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "personId"     : attributes.queryParams.personId,
+    "assignmentId" : attributes.queryParams.assignmentId,
+    "personNumber" : attributes.queryParams.personNumber,
+    "displayName"  : attributes.queryParams.displayName,
+    "departmentId" : attributes.queryParams.departmentId,
+    "limit"        : attributes.queryParams.limit default "25",
+    "offset"       : attributes.queryParams.offset default "0"
+} filterObject ((value) -> value != null and value != "")]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <set-variable variableName="httpStatus" value="503" doc:name="Status 503" doc:id="xapi-var-sw-503-001" />
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <set-variable variableName="httpStatus" value="504" doc:name="Status 504" doc:id="xapi-var-sw-504-001" />
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Set outboundHeaders" doc:id="xapi-sw-transform-headers-001">
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+                <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-cache",
+    "x-frame-options": "SAMEORIGIN",
+    "x-xss-protection": "1; mode=block",
+    "x-trace-id": vars.traceId default correlationId
+}]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="xapi-log-resp-sw-001"
+            message='#[%dw 2.0
+output application/json
+---
+{
+    "level": "INFO",
+    "schemaVersion": "1.0.0",
+    "logType": "SYSTEM",
+    "sourceIP": "N/A",
+    "status": "SUCCESS",
+    "message": (attributes.method default "") ++ " " ++ (attributes.requestPath default ""),
+    "logOrigin": "INTERNAL",
+    "timestamp": (now() >> "UTC") as String {format: "dd/MM/yyyy:HH:mm:ss xxx"},
+    "tracingId": vars.traceId default correlationId default "",
+    "hostname": server.host default "Unknown-Host",
+    "eventType": "SYSTEM_TASK_COMPLETED",
+    "application": { "name": p("app.name") default "", "version": "1.0.0", "env": p("mule.env") default "", "kind": "rest-service" },
+    "measurement": { "method": flow.name, "elapsedTime": (now() - vars.startDate) as Number {unit: "milliseconds"} },
+    "destinationIP": "N/A",
+    "additionalInfo": { "clientID": vars.traceId default correlationId default "" }
+}]' />
+
+    </flow>
+
+</mule>

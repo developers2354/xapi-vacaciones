@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        XAPI - GET /api/v1/team/data?managerId=X&limit=N&offset=N
+        Retorna la lista de colaboradores del equipo de un gerente.
+        Delega al BAPI /api/v1/team/data.
+    -->
+    <flow name="xapi-get-team-data-flow" doc:id="xapi-get-team-data-001">
+
+        <!-- Listener propio eliminado: ahora entra por xapi-vacaciones-main (APIKit) para que apliquen las políticas de API Manager. -->
+
+        <set-variable value="#[now()]" doc:name="Set StartDate" doc:id="xapi-tdata-startdate-001" variableName="startDate" />
+        <set-variable value="#[attributes.headers['x-trace-id'] default correlationId]" doc:name="Set TraceId" doc:id="xapi-tdata-traceid-001" variableName="traceId" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="xapi-log-start-tdata-001"
+            message='#[%dw 2.0
+output application/json
+---
+{
+    "level": "INFO",
+    "schemaVersion": "1.0.0",
+    "logType": "SYSTEM",
+    "sourceIP": (attributes.remoteAddress default "N/A") replace "/" with "" replace /[0-9]/ with "x",
+    "status": "STARTED",
+    "message": (attributes.method default "") ++ " " ++ (attributes.requestPath default ""),
+    "logOrigin": "INTERNAL",
+    "timestamp": (now() >> "UTC") as String {format: "dd/MM/yyyy:HH:mm:ss xxx"},
+    "tracingId": vars.traceId default correlationId default "",
+    "hostname": server.host default "Unknown-Host",
+    "eventType": "SYSTEM_TASK_STARTED",
+    "application": {
+        "name": p("app.name") default "",
+        "version": "1.0.0",
+        "env": p("mule.env") default "",
+        "kind": "rest-service"
+    },
+    "measurement": { "method": flow.name, "elapsedTime": 0 },
+    "destinationIP": (attributes.localAddress default "N/A") replace "/" with "" replace /[0-9]/ with "x",
+    "additionalInfo": { "clientID": vars.traceId default correlationId default "" }
+}]' />
+
+        <try doc:name="Try BAPI Call" doc:id="xapi-try-tdata-001">
+            <http:request doc:name="GET Team Data BAPI" doc:id="xapi-bapi-tdata-001"
+                config-ref="HTTP_Request_BAPI"
+                path="/team/data">
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+                <http:query-params><![CDATA[#[%dw 2.0
+output application/java
+// Solo incluir params con valor. En bapi, APIKit valida los tipos del RAML
+// (month/year son integer); mandar "" provoca APIKIT:BAD_REQUEST.
+---
+{
+    "managerId" : attributes.queryParams.managerId default "",
+    "limit"     : attributes.queryParams.limit  default "30",
+    "offset"    : attributes.queryParams.offset default "0"
+}
+++ (if ((attributes.queryParams.departmentId default "") != "") { "departmentId" : attributes.queryParams.departmentId } else {})
+++ (if ((attributes.queryParams.assignmentId default "") != "") { "assignmentId" : attributes.queryParams.assignmentId } else {})
+++ (if ((attributes.queryParams.month        default "") != "") { "month"        : attributes.queryParams.month        } else {})
+++ (if ((attributes.queryParams.year         default "") != "") { "year"         : attributes.queryParams.year         } else {})
+++ (if ((attributes.queryParams.query        default "") != "") { "query"        : attributes.queryParams.query        } else {})]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="xapi-log-fin-tdata-001"
+            message='#[%dw 2.0
+output application/json
+---
+{
+    "level": "INFO",
+    "schemaVersion": "1.0.0",
+    "logType": "SYSTEM",
+    "sourceIP": (attributes.remoteAddress default "N/A") replace "/" with "" replace /[0-9]/ with "x",
+    "status": "SUCCESS",
+    "message": (attributes.method default "") ++ " " ++ (attributes.requestPath default ""),
+    "logOrigin": "INTERNAL",
+    "timestamp": (now() >> "UTC") as String {format: "dd/MM/yyyy:HH:mm:ss xxx"},
+    "tracingId": vars.traceId default correlationId default "",
+    "hostname": server.host default "Unknown-Host",
+    "eventType": "SYSTEM_TASK_COMPLETED",
+    "application": {
+        "name": p("app.name") default "",
+        "version": "1.0.0",
+        "env": p("mule.env") default "",
+        "kind": "rest-service"
+    },
+    "measurement": {
+        "method": flow.name,
+        "elapsedTime": (now() - vars.startDate) as Number {unit: "milliseconds"}
+    },
+    "destinationIP": (attributes.localAddress default "N/A") replace "/" with "" replace /[0-9]/ with "x",
+    "additionalInfo": { "clientID": vars.traceId default correlationId default "" }
+}]' />
+
+    </flow>
+</mule>

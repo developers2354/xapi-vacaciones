@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        XAPI - PATCH /api/v1/vacations/action
+        ========================================
+        Patrón Fire & Forget + Notificaciones en PostgreSQL.
+        Enrutado por APIKit desde xapi-vacaciones.xml (sin http:listener propio).
+        Delega al BAPI → SAPI Oracle y retorna 200 inmediatamente.
+        El resultado llega al empleado/gerente vía notificaciones en PostgreSQL.
+
+        Body: { absenceId, action, comments? }
+          Quién autoriza (y con qué identidad se firma en Oracle) lo decide bapi a partir del token;
+          "autorizo" se registra con el nombre del usuario.
+        Response 200: { data: { status: "ACCEPTED", message }, meta: { status: "SUCCESS", ... } }
+    -->
+    <flow name="xapi-patch-vacation-action-flow" doc:id="xapi-patch-vac-action-flow-001">
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="xapi-patch-vac-action-log-001"
+            message='#[%dw 2.0
+output application/json
+---
+{
+    "level": "INFO",
+    "schemaVersion": "1.0.0",
+    "logType": "SYSTEM",
+    "sourceIP": "N/A",
+    "status": "STARTED",
+    "message": flow.name ++ " | action=" ++ (payload.action default "") ++ " | absenceId=" ++ (payload.absenceId default ""),
+    "logOrigin": "INTERNAL",
+    "timestamp": (now() >> "UTC") as String {format: "dd/MM/yyyy:HH:mm:ss xxx"},
+    "tracingId": vars.traceId default correlationId default "",
+    "hostname": server.host default "Unknown-Host",
+    "eventType": "SYSTEM_TASK_STARTED",
+    "application": { "name": p("app.name") default "", "version": "1.0.0", "env": p("mule.env") default "", "kind": "rest-service" },
+    "measurement": { "method": flow.name, "elapsedTime": 0 },
+    "destinationIP": "N/A",
+    "additionalInfo": { "clientID": vars.traceId default correlationId default "" }
+}]' />
+
+        <try doc:name="Try BAPI Action" doc:id="xapi-patch-vac-action-try-001">
+            <http:request method="PATCH"
+                doc:name="PATCH Vacation Action (BAPI)"
+                doc:id="xapi-patch-vac-action-bapi-001"
+                config-ref="HTTP_Request_BAPI"
+                path="/vacations/action">
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
+    "Content-Type"    : "application/json"
+}]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <!-- Se conserva el estatus y cuerpo del BAPI (p. ej. 400 si la solicitud ya no está pendiente) -->
+                    <set-variable variableName="downstreamErrorBody" value='#[%dw 2.0
+output application/java
+var errorPayload = error.errorMessage.payload default null
+---
+if (errorPayload is String) errorPayload
+else if (errorPayload is Binary) (errorPayload as String {encoding: "UTF-8"})
+else if (errorPayload is Object or errorPayload is Array) write(errorPayload, "application/json")
+else if (errorPayload == null) "null"
+else (errorPayload as String)]' doc:name="Save Downstream Error"/>
+                    <set-variable variableName="downstreamHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Downstream HTTP Status"/>
+                    <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Pass-through: el BAPI/SAPI Oracle retorna 200 con mensaje "Solicitud enviada" -->
+        <ee:transform doc:name="Pass-through 200 Response" doc:id="xapi-patch-vac-action-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="xapi-patch-vac-action-log-fin-001"
+            message='#[%dw 2.0
+output application/json
+---
+{
+    "level": "INFO",
+    "schemaVersion": "1.0.0",
+    "logType": "SYSTEM",
+    "sourceIP": "N/A",
+    "status": "SUCCESS",
+    "message": "200 OK | " ++ flow.name ++ " | Fire and Forget enviado",
+    "logOrigin": "INTERNAL",
+    "timestamp": (now() >> "UTC") as String {format: "dd/MM/yyyy:HH:mm:ss xxx"},
+    "tracingId": vars.traceId default correlationId default "",
+    "hostname": server.host default "Unknown-Host",
+    "eventType": "SYSTEM_TASK_COMPLETED",
+    "application": { "name": p("app.name") default "", "version": "1.0.0", "env": p("mule.env") default "", "kind": "rest-service" },
+    "measurement": { "method": flow.name, "elapsedTime": (now() - vars.startDate) as Number {unit: "milliseconds"} },
+    "destinationIP": "N/A",
+    "additionalInfo": { "clientID": vars.traceId default correlationId default "" }
+}]' />
+    </flow>
+
+</mule>

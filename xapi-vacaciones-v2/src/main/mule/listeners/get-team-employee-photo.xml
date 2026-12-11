@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        XAPI - GET /api/v1/team/employee/photo?personId=X
+        Proxy a BAPI para obtener foto de colaborador por demanda.
+    -->
+    <flow name="get-team-employee-photo-flow" doc:id="xapi-get-team-emp-photo-001">
+
+        <!-- Listener propio eliminado: ahora entra por xapi-vacaciones-main (APIKit) para que apliquen las políticas de API Manager. -->
+
+        <set-variable variableName="startDate" value="#[now()]" doc:name="Set startDate" doc:id="xapi-var-team-photo-start-001" />
+        <set-variable variableName="traceId" value="#[attributes.headers['x-trace-id'] default correlationId]" doc:name="Set TraceId" doc:id="xapi-var-team-photo-traceid-001" />
+
+        <set-variable variableName="personId"
+            value="#[attributes.queryParams.personId default '']"
+            doc:name="Set personId"
+            doc:id="xapi-var-team-photo-pid-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="xapi-log-start-team-photo-001"
+            message='#[%dw 2.0
+output application/json
+---
+{
+    "level": "INFO",
+    "schemaVersion": "1.0.0",
+    "logType": "SYSTEM",
+    "sourceIP": (attributes.remoteAddress default "N/A") replace "/" with "" replace /[0-9]/ with "x",
+    "status": "STARTED",
+    "message": (attributes.method default "") ++ " " ++ (attributes.requestPath default ""),
+    "logOrigin": "INTERNAL",
+    "timestamp": (now() >> "UTC") as String {format: "dd/MM/yyyy:HH:mm:ss xxx"},
+    "tracingId": vars.traceId default correlationId default "",
+    "hostname": server.host default "Unknown-Host",
+    "eventType": "SYSTEM_TASK_STARTED",
+    "application": {
+        "name": p("app.name") default "",
+        "version": "1.0.0",
+        "env": p("mule.env") default "",
+        "kind": "rest-service"
+    },
+    "measurement": { "method": flow.name, "elapsedTime": 0 },
+    "destinationIP": (attributes.localAddress default "N/A") replace "/" with "" replace /[0-9]/ with "x",
+    "additionalInfo": { "clientID": vars.traceId default correlationId default "" }
+}]' />
+
+        <http:request method="GET" sendBodyMode="NEVER" doc:name="BAPI Team Employee Photo" doc:id="xapi-bapi-team-photo-001"
+            config-ref="HTTP_Request_BAPI"
+            path="/team/employee/photo"
+            responseTimeout="120000">
+            <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+            <http:query-params><![CDATA[#[output application/java
+---
+{
+    "personId" : vars.personId
+}]]]></http:query-params>
+        </http:request>
+
+        <ee:transform doc:name="Wrap Response" doc:id="xapi-transform-team-photo-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import wrap from dw::ResponseWrapper
+output application/json
+---
+wrap(payload, vars.startDate, vars.traceId)]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="xapi-log-fin-team-photo-001"
+            message='#[%dw 2.0
+output application/json
+---
+{
+    "level": "INFO",
+    "schemaVersion": "1.0.0",
+    "logType": "SYSTEM",
+    "sourceIP": (attributes.remoteAddress default "N/A") replace "/" with "" replace /[0-9]/ with "x",
+    "status": "SUCCESS",
+    "message": (attributes.method default "") ++ " " ++ (attributes.requestPath default ""),
+    "logOrigin": "INTERNAL",
+    "timestamp": (now() >> "UTC") as String {format: "dd/MM/yyyy:HH:mm:ss xxx"},
+    "tracingId": vars.traceId default correlationId default "",
+    "hostname": server.host default "Unknown-Host",
+    "eventType": "SYSTEM_TASK_COMPLETED",
+    "application": {
+        "name": p("app.name") default "",
+        "version": "1.0.0",
+        "env": p("mule.env") default "",
+        "kind": "rest-service"
+    },
+    "measurement": {
+        "method": flow.name,
+        "elapsedTime": (now() - vars.startDate) as Number {unit: "milliseconds"}
+    },
+    "destinationIP": (attributes.localAddress default "N/A") replace "/" with "" replace /[0-9]/ with "x",
+    "additionalInfo": { "clientID": vars.traceId default correlationId default "" }
+}]' />
+
+    </flow>
+</mule>

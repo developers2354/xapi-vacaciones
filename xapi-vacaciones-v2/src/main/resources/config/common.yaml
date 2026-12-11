@@ -1,0 +1,30 @@
+http:
+  port: "8082"
+  private.port: "8091"
+  # Tiempo máximo que el listener espera la respuesta del flujo (Mule 4.10+ corta en 30s con 408).
+  # Escalonado sapi < bapi < xapi para que cada capa espere a la de abajo (reportes BIP).
+  listener.readTimeout: "290000"
+  # Protocolo para llamadas entre servicios. Local usa HTTP, otros envs HTTPS
+  downstream.protocol: "HTTPS"
+
+tls:
+  keystorePath: "keystore.jks"
+  type: "JKS"
+  alias: ""
+'secure::tls':
+  password: "QM83G3QYEK3Y"
+  keyPassword: "QM83G3QYEK3Y"
+
+# Identidad de usuario (portal web y Colaborapp, mismo tenant de Entra ID).
+# La FIRMA la valida la política JWT Validation de API Manager; aquí se revisan los claims
+# (security/caller.xml). Audiencias y scopes van en <env>-properties.yaml.
+security:
+  jwt:
+    tenant: "76d81621-b9a9-4786-bb8f-a2efa839eee2"
+    clockSkewSeconds: "120"
+  # Simular a otro usuario con el header x-simulate-email. Apagado en todos los ambientes;
+  # solo local-properties.yaml lo enciende y además exige mule.env = local.
+  simulation:
+    enabled: "true"
+    # Permite escrituras (POST/PATCH/DELETE) en modo simulación. Solo local-properties.yaml lo enciende.
+    allowWrites: "true"

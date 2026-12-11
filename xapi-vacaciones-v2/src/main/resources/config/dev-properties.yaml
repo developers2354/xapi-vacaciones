@@ -1,0 +1,26 @@
+# Propiedades NO sensibles especificas de este entorno.
+# (Las comunes van en common.yaml; las sensibles en config/secured/.)
+# El api.id de API Manager se inyecta como variable de entrada en el deploy: -Dapi.id=<ID>.
+
+# --- Funcionalidad nueva (seguridad por JWT de Entra ID e integración Liquidaciones) ---
+http:
+  listener.readTimeout: "290000"
+
+# La firma la valida la política JWT Validation de API Manager; aquí se revisan los claims.
+security:
+  jwt:
+    tenant: "76d81621-b9a9-4786-bb8f-a2efa839eee2"
+    clockSkewSeconds: "120"
+    # Tokens aceptados: portal web (365d5e87…) y Colaborapp (cf0329c2…).
+    audiences: "api://365d5e87-d398-4a85-b604-20734894a903,365d5e87-d398-4a85-b604-20734894a903,api://cf0329c2-18ca-4323-bdc7-08201aa76947,cf0329c2-18ca-4323-bdc7-08201aa76947"
+    scopes: "administrator-vacations,qaapicolaborapp"
+  # Simulación de usuario (x-simulate-email): apagada; solo se enciende en local.
+  simulation:
+    enabled: "false"
+    allowWrites: "false"
+
+# RF26 - Sistema de Liquidaciones (Client App de Anypoint). Solo el HASH SHA-256 del client_secret.
+integrations:
+  liquidaciones:
+    clientIds: ""
+    secretHash: ""

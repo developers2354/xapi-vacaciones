@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        XAPI - GET /api/v1/vacations/action/status/{jobId}
+        ====================================================
+        Endpoint de polling para consultar el resultado de una acción
+        de autorización/rechazo de vacaciones procesada de forma asíncrona.
+
+        El cliente llama a este endpoint cada N segundos después de recibir
+        el 202 del PATCH /api/v1/vacations/action, hasta que status sea
+        SUCCESS o FAILED.
+
+        Flujo: XAPI → BAPI → SAPI Vacaciones → PostgreSQL
+
+        Response 200:
+        {
+          "data": {
+            "jobId"      : "vac_action_123_1716000000000",
+            "absenceId"  : "300000413196009",
+            "personId"   : "300000413196009",
+            "action"     : "APPROVE",
+            "status"     : "PROCESSING | SUCCESS | FAILED",
+            "message"    : "...",
+            "errorDetail": null,
+            "createdAt"  : "2026-05-18T15:00:00",
+            "updatedAt"  : "2026-05-18T15:00:30"
+          },
+          "meta": { "status": "SUCCESS", "time_elapsed": "45ms", "id_transaction": "vacaciones_v1_..." }
+        }
+    -->
+    <flow name="xapi-get-vacation-action-status-flow" doc:id="xapi-get-vac-status-flow-001">
+
+        <!-- Listener propio eliminado: ahora entra por xapi-vacaciones-main (APIKit) para que apliquen las políticas de API Manager. -->
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="xapi-get-vac-status-start-001" />
+
+        <set-variable variableName="traceId" value="#[attributes.headers['x-trace-id'] default correlationId]"
+            doc:name="Set traceId" doc:id="xapi-get-vac-status-trace-001" />
+
+        <set-variable variableName="jobId" value="#[attributes.uriParams.jobId]"
+            doc:name="Set jobId" doc:id="xapi-get-vac-status-var-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="xapi-get-vac-status-log-001"
+            message='#[%dw 2.0
+output application/json
+---
+{
+    "level": "INFO",
+    "schemaVersion": "1.0.0",
+    "logType": "SYSTEM",
+    "sourceIP": (attributes.remoteAddress default "N/A") replace "/" with "" replace /[0-9]/ with "x",
+    "status": "STARTED",
+    "message": (attributes.method default "") ++ " " ++ (attributes.requestPath default ""),
+    "logOrigin": "INTERNAL",
+    "timestamp": (now() >> "UTC") as String {format: "dd/MM/yyyy:HH:mm:ss xxx"},
+    "tracingId": vars.traceId default correlationId default "",
+    "hostname": server.host default "Unknown-Host",
+    "eventType": "SYSTEM_TASK_STARTED",
+    "application": { "name": p("app.name") default "", "version": "1.0.0", "env": p("mule.env") default "", "kind": "rest-service" },
+    "measurement": { "method": flow.name, "elapsedTime": 0 },
+    "destinationIP": (attributes.localAddress default "N/A") replace "/" with "" replace /[0-9]/ with "x",
+    "additionalInfo": { "clientID": vars.traceId default correlationId default "" }
+}]' />
+
+        <try doc:name="Try BAPI Job Status" doc:id="xapi-get-vac-status-try-001">
+            <http:request doc:name="GET Vacation Action Status (BAPI)"
+                doc:id="xapi-get-vac-status-bapi-001"
+                config-ref="HTTP_Request_BAPI"
+                path="#['/vacations/action/status/' ++ vars.jobId]">
+                <http:headers><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Pass-through: el BAPI ya retorna el wrapper {data, meta} de SAPI Vacaciones -->
+        <ee:transform doc:name="Pass-through Status Response" doc:id="xapi-get-vac-status-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+                <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-cache",
+    "x-frame-options": "SAMEORIGIN",
+    "x-xss-protection": "1; mode=block",
+    "x-trace-id": vars.traceId default correlationId
+}]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="xapi-get-vac-status-log-fin-001"
+            message='#[%dw 2.0
+output application/json
+---
+{
+    "level": "INFO",
+    "schemaVersion": "1.0.0",
+    "logType": "SYSTEM",
+    "sourceIP": "N/A",
+    "status": "SUCCESS",
+    "message": (attributes.method default "") ++ " " ++ (attributes.requestPath default ""),
+    "logOrigin": "INTERNAL",
+    "timestamp": (now() >> "UTC") as String {format: "dd/MM/yyyy:HH:mm:ss xxx"},
+    "tracingId": vars.traceId default correlationId default "",
+    "hostname": server.host default "Unknown-Host",
+    "eventType": "SYSTEM_TASK_COMPLETED",
+    "application": { "name": p("app.name") default "", "version": "1.0.0", "env": p("mule.env") default "", "kind": "rest-service" },
+    "measurement": { "method": flow.name, "elapsedTime": (now() - vars.startDate) as Number {unit: "milliseconds"} },
+    "destinationIP": "N/A",
+    "additionalInfo": { "clientID": vars.traceId default correlationId default "" }
+}]' />
+    </flow>
+
+</mule>

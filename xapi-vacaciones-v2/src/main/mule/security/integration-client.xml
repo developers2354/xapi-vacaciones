@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+    <!--
+        XAPI - Autenticación de sistemas externos (/api/v1/integrations/*).
+
+        xapi-integration-client-subflow
+          Entrada : headers client_id y client_secret (Client App de Anypoint Exchange del sistema consumidor).
+          Salida  : vars.integrationClientId
+          Error   : APP:UNAUTHORIZED (401).
+
+        En CloudHub, la política Client ID Enforcement de API Manager (aplicada SOLO a /integrations/*)
+        valida las credenciales contra Anypoint. Esta revisión en código es la segunda barrera y falla
+        cerrado aunque la política no esté aplicada:
+          client_id ∈ integrations.liquidaciones.clientIds
+          SHA-256(client_secret) = integrations.liquidaciones.secretHash
+        Siempre se exige. El secreto nunca se escribe en logs.
+    -->
+    <sub-flow name="xapi-integration-client-subflow" doc:id="xapi-integration-client-001">
+        <ee:transform doc:name="Validate Client" doc:id="xapi-integration-client-transform-001">
+            <ee:variables>
+                <ee:set-variable variableName="integrationAuth"><![CDATA[%dw 2.0
+import toHex from dw::core::Binaries
+import hashWith from dw::Crypto
+output application/java
+var clientId     = trim((attributes.headers.client_id default "") as String)
+var clientSecret = (attributes.headers.client_secret default "") as String
+var allowedIds   = ((p('integrations.liquidaciones.clientIds') default "") splitBy ",") map trim($) filter !isEmpty($)
+var expectedHash = lower(trim(p('integrations.liquidaciones.secretHash') default ""))
+var givenHash    = if (isEmpty(clientSecret)) "" else lower(toHex(hashWith(clientSecret as Binary {encoding: "UTF-8"}, "SHA-256")))
+---
+if (isEmpty(clientId) or isEmpty(clientSecret))      { ok: false, reason: "Faltan las credenciales del sistema (client_id / client_secret)." }
+else if (isEmpty(allowedIds) or isEmpty(expectedHash)) { ok: false, reason: "Integración no configurada en este ambiente." }
+else if (!(allowedIds contains clientId))             { ok: false, reason: "El sistema no está autorizado para esta API." }
+else if (givenHash != expectedHash)                   { ok: false, reason: "Credenciales del sistema inválidas." }
+else { ok: true, clientId: clientId }]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <choice doc:name="¿Cliente válido?" doc:id="xapi-integration-client-choice-001">
+            <when expression="#[!(vars.integrationAuth.ok default false)]">
+                <logger level="WARN" doc:name="Logger Rechazo" doc:id="xapi-integration-client-log-deny-001"
+                    message='#[output application/java --- "INTEGRACION | RECHAZADO | " ++ (attributes.requestPath default "") ++ " | clientId=" ++ ((attributes.headers.client_id default "") as String) ++ " | " ++ (vars.integrationAuth.reason default "")]' />
+                <raise-error type="APP:UNAUTHORIZED" description="#[vars.integrationAuth.reason default 'Credenciales inválidas.']" doc:name="Raise Unauthorized" doc:id="xapi-integration-client-401-001" />
+            </when>
+        </choice>
+        <set-variable variableName="integrationClientId" value="#[vars.integrationAuth.clientId]" doc:name="Set integrationClientId" doc:id="xapi-integration-client-id-001" />
+        <remove-variable variableName="integrationAuth" doc:name="Remove integrationAuth" doc:id="xapi-integration-client-rm-001" />
+    </sub-flow>
+
+</mule>

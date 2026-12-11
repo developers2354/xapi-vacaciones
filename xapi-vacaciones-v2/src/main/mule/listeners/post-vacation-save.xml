@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+    <flow name="post-vacation-save-flow">
+        <logger level="INFO" message='#["Executing | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " - Register Vacation Request"]' />
+		<try doc:name="Try" doc:id="d54764b4-779e-4058-939b-2c91ab598717" >
+			<http:request method="POST" doc:name="Request" doc:id="f8f7464b-0811-4b6b-beb8-7b4d386f55cb" config-ref="HTTP_Request_BAPI" path="/vacations">
+			<http:headers ><![CDATA[#[import bapiHeaders from dw::BapiHeaders
+output application/java
+---
+bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
+    "Content-Type"    : "application/json"
+}]]]></http:headers>
+			</http:request>
+		        <error-handler>
+            <on-error-propagate type="HTTP:CONNECTIVITY">
+                <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate type="HTTP:TIMEOUT">
+                <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                <set-variable variableName="downstreamErrorBody" value='#[%dw 2.0
+output application/java
+var errorPayload = error.errorMessage.payload default null
+---
+if (errorPayload is String) errorPayload
+else if (errorPayload is Binary) (errorPayload as String {encoding: "UTF-8"})
+else if (errorPayload is Object or errorPayload is Array) write(errorPayload, "application/json")
+else if (errorPayload == null) "null"
+else (errorPayload as String)]' doc:name="Save Downstream Error"/>
+                <set-variable variableName="downstreamHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Downstream HTTP Status"/>
+                <logger level="ERROR" doc:name="Downstream Error Detail" message='#[output application/java --- "DOWNSTREAM ERROR | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | status=" ++ (error.errorType.identifier default "UNKNOWN") ++ " | body=" ++ (vars.downstreamErrorBody default "null")]' />
+                <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+            </on-error-propagate>
+        </error-handler>
+    </try>
+	<ee:transform doc:name="Wrap Response" doc:id="xapi-wrap-vac-save-001">
+		<ee:message>
+			<ee:set-payload><![CDATA[%dw 2.0
+import wrap, resultError from dw::ResponseWrapper
+import messages from dw::MessageCatalog
+output application/json
+// Síncrono (sin jobs): exponer el resultado real del downstream (sapi-oracle vía bapi)
+var downstream = payload.data default {}
+---
+if (payload.error != null)
+    resultError(payload, vars.startDate, vars.traceId)
+else
+    wrap([{
+        "des_mensaje":     messages.MSG3,
+        "clv_estado":      1,
+        "des_otromensaje": messages.MSG4,
+        "status":          downstream.status default "SUCCESS",
+        "absenceId":       downstream.absenceId default null
+    }], vars.startDate, vars.traceId)]]></ee:set-payload>
+		</ee:message>
+		<ee:variables>
+			<ee:set-variable variableName="httpStatus"><![CDATA[%dw 2.0
+output application/java
+---
+if (payload.error != null) 400 else 201]]></ee:set-variable>
+		</ee:variables>
+	</ee:transform>
+    </flow>
+</mule>

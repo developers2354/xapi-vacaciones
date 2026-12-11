@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<mule
+	xmlns:module-logger="http://www.mulesoft.org/schema/mule/module-logger"
+	xmlns:api-gateway="http://www.mulesoft.org/schema/mule/api-gateway"
+	xmlns:secure-properties="http://www.mulesoft.org/schema/mule/secure-properties"
+	xmlns:tls="http://www.mulesoft.org/schema/mule/tls"
+	xmlns:http="http://www.mulesoft.org/schema/mule/http"
+	xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/tls http://www.mulesoft.org/schema/mule/tls/current/mule-tls.xsd
+http://www.mulesoft.org/schema/mule/secure-properties http://www.mulesoft.org/schema/mule/secure-properties/current/mule-secure-properties.xsd
+http://www.mulesoft.org/schema/mule/api-gateway http://www.mulesoft.org/schema/mule/api-gateway/current/mule-api-gateway.xsd
+http://www.mulesoft.org/schema/mule/module-logger http://www.mulesoft.org/schema/mule/module-logger/current/mule-module-logger.xsd">
+
+
+	<!-- Properties are loaded in the order of precedence: -->
+	<!-- 1) Secure environment properties -->
+	<!-- 2) Regular environment properties -->
+	<!-- 3) Common regular properties -->
+
+	<!-- Secure properties -->
+	<secure-properties:config
+		name="secure-env-properties"
+		doc:name="Secured Environment Configuration properties"
+		doc:id="eb4341f7-d050-4478-b9fe-cdd82a403f19"
+		file="config/secured/${mule.env}-properties.yaml" key="${mule.key}"
+		doc:description="Environment specific secure properties">
+		<secure-properties:encrypt
+			algorithm="AES" mode="CBC" />
+	</secure-properties:config>
+	
+	<!-- Non-secure properties -->
+	<configuration-properties
+		doc:name="Environment Configuration properties"
+		doc:description="Environment specific regular properties"
+		doc:id="47ad52ae-6d14-4b13-96d2-b4d49d8b0009"
+		file="config/${mule.env}-properties.yaml" />
+
+	<!-- Common Regular properties -->
+	<configuration-properties
+		doc:name="Common Configuration properties"
+		doc:description="Common - Environment independent regular properties"
+		doc:id="a353c24b-f3a0-45ad-bc6c-d72ac14ce9b9"
+		file="config/common.yaml" />
+
+	<http:listener-config
+		name="api-httpListenerConfig" doc:name="HTTP Listener config"
+		doc:id="b0e47a24-188e-4a99-a0c3-ff854a52438a">
+		<http:listener-connection host="0.0.0.0"
+			port="${http.private.port}"
+			readTimeout="${http.listener.readTimeout}"/>
+	</http:listener-config>
+	<global-property doc:name="Global Property"
+		doc:id="b0e9ac36-3587-4acc-b440-fa2c154f2c5e" name="mule.key"
+		value="REPLACE_ME_16_CHARS" />
+	<global-property doc:name="Global Property"
+		doc:id="ec5e77ea-6d8f-4e7e-b66d-8f4f427cf5e0" name="mule.env"
+		value="local" />
+	<!-- TLS Context para llamadas HTTPS entre servicios internos de CloudHub -->
+	<!-- insecure=true: acepta cualquier certificado SSL (válido para comunicación interna en CloudHub) -->
+	<tls:context name="TLS_Context" doc:name="TLS Context" doc:id="xapi-tls-context-001">
+		<tls:trust-store insecure="true" />
+	</tls:context>
+
+	<!-- API Autodiscovery: liga esta app a su instancia de API Manager (apiId) y aplica
+	     las políticas del gateway sobre el flujo principal. El apiId NO se hardcodea: se inyecta
+	     como variable de entrada (propiedad de deploy / variable de entorno 'api.id').
+	     Deploy:  mvn deploy -Pdeploy-<env> -Dapi.id=<ID_DE_LA_INSTANCIA>
+	     Local:   -M-Dapi.id=<ID> -M-Danypoint.platform.gatekeeper=disabled  (no conecta a API Manager). -->
+	<api-gateway:autodiscovery apiId="${api.id}" doc:name="API Autodiscovery" doc:id="xapi-autodiscovery-001" flowRef="xapi-vacaciones-main" ignoreBasePath="true"/>
+
+	<http:request-config name="HTTP_Request_BAPI" doc:name="HTTP Request configuration" doc:id="7fcce5bf-86d7-4ca7-b057-a4922bf17588" responseTimeout="180000" basePath="${secure::bapi.path}">
+		<http:request-connection protocol="${http.downstream.protocol}" host="${secure::bapi.host}" port="${secure::bapi.port}" />
+	</http:request-config>
+
+
+</mule>
