@@ -25,7 +25,7 @@
         "summary": "Información del empleado por número de empleado",
         "operationId": "getEmployeeInfo",
         "tags": ["Employee"],
-        "description": "Recibe el número de empleado, obtiene el personId y retorna la info completa. Incluye `roles` (COLABORADOR, LIDER, SUPLENTE, ADMIN_PERSONAL, LIQUIDACIONES), `permisos` del portal web y los datos del gerente suplido.\n\n**Combinaciones:**\n```bash\n# Con foto (default)\ncurl 'http://localhost:8091/api/v1/employee/90000002'\n# Sin foto (más rápido) → photo:\"\"\ncurl 'http://localhost:8091/api/v1/employee/90000002?includePhoto=false'\n```",
+        "description": "Recibe el número de empleado, obtiene el personId y retorna la info completa. Incluye `roles` (COLABORADOR, LIDER, SUPLENTE, ADMIN_PERSONAL, LIQUIDACIONES), `permisos` del portal web, `funcionalidades` (feature flags globales en camelCase, p. ej. `diasAdicionales` = RF22; si no se pudieron leer llega `{}` y el cliente debe tratarlas como apagadas) y los datos del gerente suplido.\n\n**Combinaciones:**\n```bash\n# Con foto (default)\ncurl 'http://localhost:8091/api/v1/employee/90000002'\n# Sin foto (más rápido) → photo:\"\"\ncurl 'http://localhost:8091/api/v1/employee/90000002?includePhoto=false'\n```",
         "parameters": [
           { "$ref": "#/components/parameters/TraceId" },
           { "name": "workerNumber", "in": "path", "required": true, "schema": { "type": "string", "example": "90000002" } },
@@ -41,7 +41,7 @@
                 "department": "06 DESARROLLO DE SOLUCIONES DE TI XIII", "center": "230463", "company": "COPPEL SA DE CV",
                 "hireDate": "2021-07-20", "seniority": "4.10", "managerName": "Gerente Ejemplo",
                 "assignmentId": "300000032301856", "legalEntityId": "300000002909032", "photo": "",
-                "employeeCategoryCode": "GCP_TRAB", "employeeCategory": "Trabajadores", "isDirectivo": false, "roles": ["COLABORADOR", "SUPLENTE"], "permisos": [], "assignmentIdGerente": "300000000000104", "personIdGerente": "300000000000102"
+                "employeeCategoryCode": "GCP_TRAB", "employeeCategory": "Trabajadores", "isDirectivo": false, "roles": ["COLABORADOR", "SUPLENTE"], "permisos": [], "funcionalidades": { "diasAdicionales": true }, "assignmentIdGerente": "300000000000104", "personIdGerente": "300000000000102"
               } },
               "meta": { "status": "SUCCESS", "time_elapsed": "2583ms", "id_transaction": "vacaciones_v1_22427e6c" }
             } } }
@@ -449,7 +449,7 @@
             "data": { "response": { "success": true, "message": "Días adicionales asignados correctamente.", "personNumber": "90000002", "value": 1, "planName": "Plan Vacaciones Dias Adicionales", "correlation_id": "dd8bc599-ed35-4ceb-8e7b-3d37dbd45c59" } },
             "meta": { "status": "SUCCESS", "time_elapsed": "280ms", "id_transaction": "vacaciones_v1_e6f28970-5f6b-11f1-82e8-52957b9be301" }
           } } } },
-          "409": { "description": "Ya se asignaron días adicionales hoy para este colaborador (límite 1/día MX). NO se llamó a Oracle. Respuesta cruda (sin envelope).", "content": { "application/json": { "example": {
+          "409": { "description": "Ya se asignaron días adicionales hoy para este colaborador (límite 1/día MX), o la funcionalidad RF22 (DIAS_ADICIONALES) está apagada por Administración de Personal (`error.code` 4016, `title` FEATURE_DISABLED). En ambos casos NO se llamó a Oracle.", "content": { "application/json": { "example": {
             "success": false, "code": "DAILY_LIMIT_EXCEEDED", "message": "Ya se asignaron días adicionales hoy para este colaborador. Intenta de nuevo mañana.", "ultima_asignacion": "2026-06-04T10:15:00"
           } } } }
         }
@@ -946,12 +946,12 @@
     },
     "/portal/permissions": {
       "get": {
-        "summary": "Permisos de Liquidaciones activos",
+        "summary": "Permisos del portal activos",
         "operationId": "getPortalPermissions",
         "tags": [
           "Portal"
         ],
-        "description": "Lista de colaboradores con rol LIQUIDACIONES. Requiere TERMINATION_GRANTS_WRITE.",
+        "description": "Lista de colaboradores con permiso activo en el portal (roles LIQUIDACIONES y ADMIN_PERSONAL). Requiere TERMINATION_GRANTS_WRITE.",
         "parameters": [
           {
             "$ref": "#/components/parameters/TraceId"
@@ -979,12 +979,12 @@
     },
     "/portal/permissions/{numEmpleado}": {
       "put": {
-        "summary": "Alta o cambio de permiso de Liquidaciones",
+        "summary": "Alta o cambio de permiso del portal",
         "operationId": "putPortalPermission",
         "tags": [
           "Portal"
         ],
-        "description": "Requiere TERMINATION_GRANTS_WRITE. El rol siempre queda LIQUIDACIONES; otorgadoPor es el usuario de la sesión. 400 si es el propio usuario; 403 si el destino es ADMIN_PERSONAL.",
+        "description": "Requiere TERMINATION_GRANTS_WRITE. `rol` LIQUIDACIONES (default) o ADMIN_PERSONAL; con ADMIN_PERSONAL `puedeVerBajas` siempre queda true. El nombre y el personId se resuelven en Oracle (lo que mande el cliente se ignora); 404 si el número no existe. otorgadoPor es el usuario de la sesión. 400 si es el propio usuario; 409 (code 4015) si se dejaría el portal sin administradores.",
         "parameters": [
           {
             "$ref": "#/components/parameters/TraceId"
@@ -1005,12 +1005,18 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "puedeVerBajas"
-                ],
                 "properties": {
+                  "rol": {
+                    "type": "string",
+                    "enum": [
+                      "LIQUIDACIONES",
+                      "ADMIN_PERSONAL"
+                    ],
+                    "default": "LIQUIDACIONES"
+                  },
                   "puedeVerBajas": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "description": "Obligatorio con rol LIQUIDACIONES; ignorado (true) con ADMIN_PERSONAL."
                   },
                   "nombrePersona": {
                     "type": "string",
@@ -1043,16 +1049,22 @@
           },
           "403": {
             "description": "Sin permiso para esta opción"
+          },
+          "404": {
+            "description": "Colaborador no encontrado en Oracle"
+          },
+          "409": {
+            "description": "Es el último administrador del portal (code 4015)"
           }
         }
       },
       "delete": {
-        "summary": "Baja de permiso de Liquidaciones",
+        "summary": "Baja de permiso del portal",
         "operationId": "deletePortalPermission",
         "tags": [
           "Portal"
         ],
-        "description": "Requiere TERMINATION_GRANTS_WRITE. Mismas reglas que PUT. 404 si no tiene permiso activo.",
+        "description": "Requiere TERMINATION_GRANTS_WRITE. Mismas reglas que PUT. 404 si no tiene permiso activo; 409 (code 4015) si es el último administrador.",
         "parameters": [
           {
             "$ref": "#/components/parameters/TraceId"
@@ -1081,12 +1093,81 @@
           "404": {
             "description": "Sin permiso activo"
           },
+          "409": {
+            "description": "Es el último administrador del portal (code 4015)"
+          },
           "401": {
             "description": "Sesión inválida o token no aceptado"
           },
           "403": {
             "description": "Sin permiso para esta opción"
           }
+        }
+      }
+    },
+    "/portal/workers/{numEmpleado}": {
+      "get": {
+        "summary": "Buscar colaborador en Oracle para asignarle permiso",
+        "operationId": "getPortalWorker",
+        "tags": ["Portal"],
+        "description": "Requiere TERMINATION_GRANTS_WRITE. Busca al colaborador en Oracle HCM y regresa `data.response.colaborador` con numEmpleado, personId, nombre, departamento, puesto, `esUsuarioActual` y `permisoActual` (null si no tiene).",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "numEmpleado", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[0-9]{1,50}$" } }
+        ],
+        "responses": {
+          "200": { "description": "Colaborador encontrado", "content": { "application/json": { "example": {
+            "data": { "response": { "colaborador": {
+              "numEmpleado": "90000002", "personId": "300000000000105", "nombre": "Colaborador Ejemplo Dos",
+              "departamento": "06 DESARROLLO DE SOLUCIONES DE TI XIII", "puesto": "PROGRAMADOR",
+              "esUsuarioActual": false, "permisoActual": null
+            } } }
+          } } } },
+          "400": { "description": "Número de empleado inválido" },
+          "401": { "description": "Sesión inválida o token no aceptado" },
+          "403": { "description": "Sin permiso para esta opción" },
+          "404": { "description": "Colaborador no encontrado en Oracle" }
+        }
+      }
+    },
+    "/portal/feature-flags": {
+      "get": {
+        "summary": "Funcionalidades (feature flags) globales",
+        "operationId": "getFeatureFlags",
+        "tags": ["Portal"],
+        "description": "Requiere FEATURE_FLAGS_WRITE (ADMIN_PERSONAL). Regresa `data.response.funcionalidades`: lista de { clave, habilitado, descripcion, actualizadoPor, updatedAt }.",
+        "parameters": [ { "$ref": "#/components/parameters/TraceId" } ],
+        "responses": {
+          "200": { "description": "Lista de funcionalidades", "content": { "application/json": { "example": {
+            "data": { "response": { "funcionalidades": [
+              { "clave": "DIAS_ADICIONALES", "habilitado": true, "descripcion": "RF22: asignación de días adicionales", "actualizadoPor": "90000001", "updatedAt": "2026-12-17T10:00:00" }
+            ] } }
+          } } } },
+          "401": { "description": "Sesión inválida o token no aceptado" },
+          "403": { "description": "Sin permiso para esta opción" }
+        }
+      }
+    },
+    "/portal/feature-flags/{clave}": {
+      "put": {
+        "summary": "Prender o apagar una funcionalidad",
+        "operationId": "putFeatureFlag",
+        "tags": ["Portal"],
+        "description": "Requiere FEATURE_FLAGS_WRITE (ADMIN_PERSONAL). Solo cambia claves existentes (404 si no existe). actualizadoPor es el usuario de la sesión y cada cambio queda en el historial. Apagar DIAS_ADICIONALES bloquea `POST /vacations/balance/add` (409/4016) en máximo 1 minuto en todos los nodos.",
+        "parameters": [
+          { "$ref": "#/components/parameters/TraceId" },
+          { "name": "clave", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{1,49}$" } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": {
+          "schema": { "type": "object", "required": ["habilitado"], "properties": { "habilitado": { "type": "boolean" } } },
+          "example": { "habilitado": false }
+        } } },
+        "responses": {
+          "200": { "description": "Funcionalidad actualizada (`data.response.funcionalidad`)", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "400": { "description": "Datos inválidos" },
+          "401": { "description": "Sesión inválida o token no aceptado" },
+          "403": { "description": "Sin permiso para esta opción" },
+          "404": { "description": "La funcionalidad no existe" }
         }
       }
     },

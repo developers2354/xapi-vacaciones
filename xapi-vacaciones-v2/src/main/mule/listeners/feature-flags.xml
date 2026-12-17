@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd">
+
+    <!--
+        XAPI - Funcionalidades del portal (feature flags, Fase 3). Delegan hacia BAPI con la identidad del token:
+          GET /api/v1/portal/feature-flags          → { funcionalidades: [ { clave, habilitado, descripcion, actualizadoPor, updatedAt } ] }
+          PUT /api/v1/portal/feature-flags/{clave}  → { funcionalidad: { ... } }   Body: { habilitado: boolean }
+
+        Ambos requieren FEATURE_FLAGS_WRITE (ADMIN_PERSONAL); lo valida BAPI (feature-flags.xml).
+        El estado que usan los clientes para ocultar opciones viene en GET /employee/{num} → funcionalidades{}.
+    -->
+
+    <flow name="xapi-get-feature-flags-flow" doc:id="xapi-ff-list-001">
+        <set-variable variableName="portalBapiPath" value="/portal/feature-flags" doc:name="Set path" doc:id="xapi-ff-list-path-001" />
+        <set-variable variableName="portalMethod" value="GET" doc:name="Set method" doc:id="xapi-ff-list-method-001" />
+        <set-variable variableName="portalResponseKey" value="funcionalidades" doc:name="Set key" doc:id="xapi-ff-list-key-001" />
+        <flow-ref name="xapi-call-bapi-portal-subflow" doc:name="Call BAPI" doc:id="xapi-ff-list-call-001" />
+    </flow>
+
+    <flow name="xapi-put-feature-flag-flow" doc:id="xapi-ff-put-001">
+        <set-variable variableName="portalBapiPath" value="#['/portal/feature-flags/' ++ (attributes.uriParams.clave as String)]" doc:name="Set path" doc:id="xapi-ff-put-path-001" />
+        <set-variable variableName="portalMethod" value="PUT" doc:name="Set method" doc:id="xapi-ff-put-method-001" />
+        <set-variable variableName="portalResponseKey" value="funcionalidad" doc:name="Set key" doc:id="xapi-ff-put-key-001" />
+        <flow-ref name="xapi-call-bapi-portal-subflow" doc:name="Call BAPI" doc:id="xapi-ff-put-call-001" />
+    </flow>
+
+</mule>

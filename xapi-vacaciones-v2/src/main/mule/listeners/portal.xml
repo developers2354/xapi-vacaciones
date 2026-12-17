@@ -13,10 +13,20 @@ http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/htt
           GET    /api/v1/portal/permissions                → { permisos: [ ... ] }            (TERMINATION_GRANTS_WRITE)
           PUT    /api/v1/portal/permissions/{numEmpleado}  → { permiso: { ... } }             (TERMINATION_GRANTS_WRITE)
           DELETE /api/v1/portal/permissions/{numEmpleado}  → { permiso: { ... } }             (TERMINATION_GRANTS_WRITE)
+          GET    /api/v1/portal/workers/{numEmpleado}      → { colaborador: { ... } }         (TERMINATION_GRANTS_WRITE; busca en Oracle)
+          GET    /api/v1/portal/feature-flags              → { funcionalidades: [ ... ] }     (FEATURE_FLAGS_WRITE; listeners/feature-flags.xml)
+          PUT    /api/v1/portal/feature-flags/{clave}      → { funcionalidad: { ... } }       (FEATURE_FLAGS_WRITE; listeners/feature-flags.xml)
 
-        El rol y los permisos del usuario de la sesión vienen en GET /employee/{num} (roles[], permisos[]).
-        Todos exigen token (401). Las reglas de negocio y el 403 los aplica BAPI (portal.xml).
+        El rol y los permisos del usuario de la sesión vienen en GET /employee/{num} (roles[], permisos[], funcionalidades{}).
+        Todos exigen token (401). Las reglas de negocio y el 403/404/409 los aplica BAPI (portal.xml, feature-flags.xml).
     -->
+
+    <flow name="xapi-get-portal-worker-flow" doc:id="xapi-portal-worker-001">
+        <set-variable variableName="portalBapiPath" value="#['/portal/workers/' ++ (attributes.uriParams.numEmpleado as String)]" doc:name="Set path" doc:id="xapi-portal-worker-path-001" />
+        <set-variable variableName="portalMethod" value="GET" doc:name="Set method" doc:id="xapi-portal-worker-method-001" />
+        <set-variable variableName="portalResponseKey" value="colaborador" doc:name="Set key" doc:id="xapi-portal-worker-key-001" />
+        <flow-ref name="xapi-call-bapi-portal-subflow" doc:name="Call BAPI" doc:id="xapi-portal-worker-call-001" />
+    </flow>
 
     <flow name="xapi-get-portal-permissions-flow" doc:id="xapi-portal-list-001">
         <set-variable variableName="portalBapiPath" value="/portal/permissions" doc:name="Set path" doc:id="xapi-portal-list-path-001" />
@@ -80,6 +90,18 @@ bapiHeaders(vars.traceId default correlationId, vars.callerEmail)]]]></http:head
                 </otherwise>
             </choice>
             <error-handler>
+                <!-- 409 de BAPI (último administrador): Mule lo entrega como MULE:UNKNOWN; se pasa tal cual
+                     al handler APP:DOWNSTREAM_ERROR de xapi-vacaciones.xml (mismo patrón que patch-vacation-update.xml). -->
+                <on-error-propagate when="#[((error.errorMessage.attributes.statusCode default 0) as Number) == 409]" doc:name="409 Conflict" doc:id="xapi-portal-409-001">
+                    <set-variable variableName="downstreamErrorBody" doc:name="Save Downstream Error" doc:id="xapi-portal-409-body-001"
+                        value="#[%dw 2.0
+import try from dw::Runtime
+output application/java
+---
+(try(() -> write(error.errorMessage.payload, &quot;application/json&quot;)).result) default '{}']" />
+                    <set-variable variableName="downstreamHttpStatus" value="CONFLICT" doc:name="Save Downstream HTTP Status" doc:id="xapi-portal-409-status-001" />
+                    <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description default 'Conflicto con el estado actual.']" />
+                </on-error-propagate>
                 <on-error-propagate type="HTTP:CONNECTIVITY">
                     <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
                 </on-error-propagate>

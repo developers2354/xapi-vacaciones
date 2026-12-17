@@ -121,6 +121,13 @@ bapiHeaders(vars.traceId default correlationId, vars.callerEmail) ++ {
             </http:request>
 
             <error-handler>
+                <!-- RF22: bapi responde 409 FEATURE_DISABLED cuando Administración de Personal
+                     apagó "Días adicionales". Se propaga como 409/4016 (no como 502) y sin log. -->
+                <on-error-propagate doc:name="On Error Feature Disabled (409)" doc:id="xapi-vac-add-feature-disabled-001"
+                    when="#[(error.errorMessage.attributes.statusCode default 0) == 409]">
+                    <raise-error type="APP:FEATURE_DISABLED"
+                        description="#[error.errorMessage.payload.error.message default 'La asignación de días adicionales está deshabilitada por Administración de Personal.']" />
+                </on-error-propagate>
                 <!-- Si Oracle HCM falla, NO registramos log y propagamos el error al cliente -->
                 <on-error-propagate type="HTTP:CONNECTIVITY">
                     <raise-error type="APP:CONNECTIVITY_ERROR"

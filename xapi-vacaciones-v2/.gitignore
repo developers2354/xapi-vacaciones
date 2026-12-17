@@ -50,3 +50,6 @@ velocity.log
 .tooling-project
 
 # .project y .classpath SI se versionan: Anypoint Studio los necesita para importar y compilar
+
+# Propiedades seguras solo locales (leen variables VAC_*)
+**/config/secured/local-properties.yaml

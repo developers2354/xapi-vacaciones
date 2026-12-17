@@ -255,6 +255,38 @@ output application/java
 					</ee:variables>
 				</ee:transform>
 			</on-error-propagate>
+			<!-- RF22: funcionalidad apagada por Administración de Personal (bapi 409/4016) → 409 -->
+			<on-error-propagate type="APP:FEATURE_DISABLED" doc:name="On Funcionalidad deshabilitada (409)" doc:id="err-feature-disabled-xapi-001">
+				<logger level="WARN" doc:name="Logger Feature Disabled" doc:id="err-feature-disabled-xapi-002" message="#['Feature disabled | ' ++ flow.name ++ ' | ' ++ (error.description default '')]"/>
+				<ee:transform doc:name="Transform 409" doc:id="err-feature-disabled-xapi-003">
+					<ee:message>
+						<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+	"error": {
+	    "id": "API-016",
+	    "code": 4016,
+	    "title": "FEATURE_DISABLED",
+	    "message": error.description default "La funcionalidad está deshabilitada.",
+	    "description": "Esta funcionalidad fue deshabilitada por Administración de Personal."
+	}
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables>
+						<ee:set-variable variableName="httpStatus"><![CDATA[409]]></ee:set-variable>
+						<ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{
+	"x-content-type-options": "nosniff",
+	"cache-control": "no-cache",
+	"x-frame-options": "SAMEORIGIN",
+	"x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
 			<!-- Acción no permitida en xapi (p. ej. escritura en modo simulación local, security/caller.xml) → 403 -->
 			<on-error-propagate type="APP:FORBIDDEN" doc:name="On Error Forbidden (403)" doc:id="err-forbidden-xapi-001">
 				<logger level="WARN" doc:name="Logger Forbidden" doc:id="err-forbidden-xapi-002" message="#['Forbidden | ' ++ flow.name ++ ' | ' ++ (error.description default '')]"/>
@@ -673,6 +705,16 @@ output application/java
     </flow>
     <flow name="delete:\portal\permissions\(numEmpleado):xapi-vacaciones-config">
         <flow-ref name="xapi-delete-portal-permission-flow" doc:id="xapi-apikit-portal-del-ref-001"/>
+    </flow>
+    <flow name="get:\portal\workers\(numEmpleado):xapi-vacaciones-config">
+        <flow-ref name="xapi-get-portal-worker-flow" doc:id="xapi-apikit-portal-worker-ref-001"/>
+    </flow>
+    <!-- Funcionalidades (feature flags, RF22) -->
+    <flow name="get:\portal\feature-flags:xapi-vacaciones-config">
+        <flow-ref name="xapi-get-feature-flags-flow" doc:id="xapi-apikit-ff-list-ref-001"/>
+    </flow>
+    <flow name="put:\portal\feature-flags\(clave):application\json:xapi-vacaciones-config">
+        <flow-ref name="xapi-put-feature-flag-flow" doc:id="xapi-apikit-ff-put-ref-001"/>
     </flow>
     <!-- Catálogos de combos de Reportes (Fase 2) -->
     <flow name="get:\catalog\legal-employers:xapi-vacaciones-config">
