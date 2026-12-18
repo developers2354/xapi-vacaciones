@@ -7,13 +7,8 @@ http:
   # Protocolo para llamadas entre servicios. Local usa HTTP, otros envs HTTPS
   downstream.protocol: "HTTPS"
 
-tls:
-  keystorePath: "keystore.jks"
-  type: "JKS"
-  alias: ""
-'secure::tls':
-  password: "QM83G3QYEK3Y"
-  keyPassword: "QM83G3QYEK3Y"
+# TLS de entrada/salida: no se configura keystore propio en la app (CloudHub termina TLS en el balanceador).
+# Si algún día se requiere, sus claves deben ir solo en las propiedades seguras de Runtime Manager.
 
 # Identidad de usuario (portal web y Colaborapp, mismo tenant de Entra ID).
 # La FIRMA la valida la política JWT Validation de API Manager; aquí se revisan los claims
